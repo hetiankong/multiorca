@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>MultiOrca</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body data-mode="orca">
+    <header>
+      <div id="brand">
+        <svg width="24" height="22" viewBox="0 0 24 22" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M1 15C5 13 6 7 5 3c7 1 10 4 12 9l5-2c0 6-5 10-12 10-4 0-7-2-9-5z"
+          />
+          <path class="cut" d="M5 16c4-3 5-7 4-9 4 2 5 6 8 7-5 5-10 4-12 2z" /></svg
+        >MultiOrca
+      </div>
+      <nav aria-label="Workspace">
+        <button data-mode="orca" aria-pressed="true" title="Orca · ⌃⌘1">
+          <svg viewBox="0 0 20 20">
+            <rect x="2" y="3" width="16" height="14" rx="3" />
+            <path d="m6 8 2 2-2 2m5 0h3" /></svg
+          >Orca
+        </button>
+        <button data-mode="multica" aria-pressed="false" title="Multica · ⌃⌘2">
+          <svg viewBox="0 0 20 20">
+            <path d="m10 2 8 4-8 4-8-4 8-4Zm-8 8 8 4 8-4m-16 4 8 4 8-4" /></svg
+          >Multica<span id="unread" hidden></span>
+        </button>
+        <button data-mode="split" aria-pressed="false" title="Split · ⌃⌘3">
+          <svg viewBox="0 0 20 20">
+            <rect x="2" y="3" width="16" height="14" rx="3" />
+            <path d="M10 3v14" /></svg
+          ><span data-i="split">Split</span>
+        </button>
+      </nav>
+      <div id="tools">
+        <input
+          type="range"
+          min="28"
+          max="72"
+          value="50"
+          aria-label="Split ratio"
+          title="Split ratio"
+          id="ratio"
+          hidden
+        />
+        <button id="runtime" aria-label="Multica runtime" title="Multica runtime">
+          <i></i><span id="status"></span>
+        </button>
+        <button id="prefs" aria-label="MultiOrca settings" title="MultiOrca">
+          <svg viewBox="0 0 20 20">
+            <path d="M3 6h5m4 0h5M3 14h9m4 0h1" />
+            <circle cx="10" cy="6" r="2" />
+            <circle cx="14" cy="14" r="2" />
+          </svg>
+        </button>
+      </div>
+    </header>
+    <section id="shade" hidden>
+      <main role="dialog" aria-labelledby="heading" aria-modal="true">
+        <div class="row">
+          <h1 id="heading">MultiOrca</h1>
+          <button id="close" aria-label="Close">×</button>
+        </div>
+        <div id="versions"></div>
+        <div id="runtime-states" class="row">
+          <span id="orca-runtime"></span><span id="multi-runtime"></span>
+        </div>
+        <div class="row actions">
+          <button id="manage" data-i="manage">Local runtime</button>
+          <button id="reload" data-i="reload">Reload Multica</button>
+          <button id="project" data-i="project">Releases ↗</button>
+        </div>
+        <label class="inline"
+          ><input type="checkbox" id="tray" /><span data-i="tray"
+            >Show Multica in the menu bar</span
+          ></label
+        >
+        <h2 data-i="server">Multica connection</h2>
+        <p id="source"></p>
+        <form>
+          <label
+            ><span data-i="client">Client</span
+            ><select name="client" id="client">
+              <option value="desktop">Multica Desktop</option>
+              <option value="web">Multica Web</option>
+            </select></label
+          >
+          <label
+            >API<input
+              name="apiUrl"
+              type="url"
+              required
+              placeholder="https://api.multica.ai"
+              autocomplete="off"
+          /></label>
+          <label
+            >Web<input name="appUrl" type="url" placeholder="https://multica.ai" autocomplete="off"
+          /></label>
+          <label
+            >WebSocket<input
+              name="wsUrl"
+              type="url"
+              placeholder="wss://api.multica.ai/ws"
+              autocomplete="off"
+          /></label>
+          <p data-i="hint">Use HTTPS or loopback. Changes apply after the next app restart.</p>
+          <div class="row">
+            <button id="reset" type="button" data-i="reset">Use Desktop defaults</button
+            ><button class="primary" data-i="save" type="submit">Save connection</button>
+          </div>
+        </form>
+        <p role="status" id="result"></p>
+        <div class="keys">
+          <span>⌃⌘1 &nbsp; Orca</span><span>⌃⌘2 &nbsp; Multica</span
+          ><span>⌃⌘3 &nbsp; <span data-i="split">Split</span></span>
+        </div>
+      </main>
+    </section>
+    <div id="failure" hidden>
+      <h2 data-i="error">Multica could not load</h2>
+      <button id="retry" data-i="retry">Retry</button>
+    </div>
+    <script src="bar.js"></script>
+  </body>
+</html>

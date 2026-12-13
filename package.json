@@ -2,9 +2,8 @@
   "name": "multiorca",
   "version": "0.1.0",
   "private": true,
-  "license": "MIT",
   "description": "Native Orca and Multica workspaces in one macOS window",
-  "engines": { "node": ">=22" },
+  "license": "MIT",
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "prepare:sources": "node scripts/integrate.mjs",
@@ -13,6 +12,13 @@
     "start": "node scripts/launch.mjs",
     "test": "node --test test/*.test.mjs",
     "smoke": "node test/smoke.mjs",
-    "upstream": "node scripts/upstream.mjs"
+    "upstream": "node scripts/upstream.mjs",
+    "test:host": "node test/host-sandbox.mjs",
+    "test:session": "node test/session.mjs",
+    "test:daemon": "node test/daemon.mjs",
+    "test:integration": "npm run test:host && npm run test:session && npm run test:daemon && npm run smoke"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
