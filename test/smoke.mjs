@@ -1,3 +1,4 @@
+import { processFailures } from './support/process-failures.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -525,6 +526,7 @@ async function run() {
   let pid
   let orca
   let electronLog = ''
+  const fatal = processFailures()
   let stage = 'prepare isolation'
   const trackError = (label, error) => {
     const details = [error.stack ?? error.message ?? error, error.cause?.message]
@@ -566,6 +568,7 @@ async function run() {
     pid = app.process().pid
     for (const stream of [app.process().stdout, app.process().stderr]) {
       stream?.setEncoding('utf8').on('data', (chunk) => {
+        fatal.observe(stream, chunk)
         electronLog = `${electronLog}${chunk}`.slice(-24_000)
       })
     }
@@ -680,6 +683,7 @@ async function run() {
     if (close) await Promise.race([close, delay(2_000)])
     await fixture.close()
     result.loopback = { requests: fixture.requests, forbidden: fixture.forbidden }
+    if (fatal.reason) trackError('Electron child processes', new Error(fatal.reason))
     result.ok = result.errors.length === 0
     if (!result.ok && electronLog)
       await writeFile(join(output, 'electron.log'), redact(electronLog, isolation))

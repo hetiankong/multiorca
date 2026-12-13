@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import { createServer as tcpServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import {
   close,
@@ -35,7 +36,7 @@ const user = {
   id: '11111111-1111-4111-8111-111111111111',
   name: 'Synthetic owner',
   email,
-  language: 'en',
+  language: null,
   onboarded_at: stamp,
   onboarding_questionnaire: { source: 'other' },
   star_prompt_starred_at: stamp
@@ -101,7 +102,7 @@ async function readJSON(request) {
   return JSON.parse(body)
 }
 
-function mock() {
+function mock(slow) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 4096 })
   const authed = new Set()
   const calls = []
@@ -118,13 +119,18 @@ function mock() {
     const authorization = request.headers.authorization
     const authenticated = authorization === `Bearer ${token}`
     calls.push({ method, pathname, authenticated, workspace: request.headers['x-workspace-slug'] })
+    if (slow && !pathname.startsWith('/fixture/')) await delay(180)
     if (authorization && !authenticated) violations.push('unexpected REST authorization')
     if (method === 'OPTIONS') {
       response.writeHead(204)
       return response.end()
     }
     if (method === 'GET' && pathname === '/fixture/connection-state') {
-      return json(response, { active: authed.size, closed: events.closed })
+      return json(response, {
+        active: authed.size,
+        authenticated: events.authenticated,
+        closed: events.closed
+      })
     }
     if (pathname === '/api/config')
       return json(response, { feature_flags: {}, allow_signup: false })
@@ -136,8 +142,9 @@ function mock() {
       return json(response, { token, user })
     }
     if (pathname === '/fixture/push' && method === 'POST') {
-      if (!authenticated || !authed.size || updated)
+      if (!authenticated || !authed.size)
         return json(response, { error: 'no authorized socket' }, 409)
+      if (updated) return json(response, { ok: true })
       updated = true
       for (const socket of authed) {
         socket.send(
@@ -244,7 +251,7 @@ function mock() {
     }
     events.upgraded += 1
     sockets.handleUpgrade(request, socket, head, (ws) => {
-      ws.on('message', (data) => {
+      ws.on('message', async (data) => {
         let frame
         try {
           frame = JSON.parse(data)
@@ -259,6 +266,8 @@ function mock() {
             ws.close()
             return
           }
+          if (slow) await delay(2_000)
+          if (ws.readyState !== 1 || authed.has(ws)) return
           authed.add(ws)
           events.authenticated += 1
           ws.send(JSON.stringify({ type: 'auth_ack' }))
@@ -289,20 +298,21 @@ function mock() {
 }
 
 async function run() {
+  const ciRepro = process.env.MULTIORCA_SESSION_CI_REPRO === '1'
   const output = join(repo, '.cache/session')
   await mkdir(output, { recursive: true, mode: 0o700 })
   const reportPath = join(output, 'result.json')
   await rm(reportPath, { force: true })
   const root = await mkdtemp(join(realpathSync('/tmp'), 'multiorca-session-'))
   const boundary = await mkdtemp(join(output, 'boundary-'))
-  const backend = mock()
+  const backend = mock(ciRepro)
   const excluded = tcpServer((socket) => {
     excludedHits += 1
     socket.destroy()
   })
   let excludedHits = 0
-  let foreground, child
-  const log = []
+  let foreground, child, exit, diagnostics
+  let stage = 'setup disposable fixture'
   try {
     const [port, deniedPort] = await Promise.all([listen(backend.server), listen(excluded)])
     const url = `http://127.0.0.1:${port}`
@@ -345,6 +355,7 @@ async function run() {
         workspace,
         issue,
         updatedTitle,
+        ciRepro,
         profileDir: join(env.HOME, '.multica', 'profiles', `multiorca-127.0.0.1-${port}`)
       }),
       { mode: 0o600 }
@@ -355,6 +366,7 @@ async function run() {
       '{"name":"multiorca-session-fixture","main":"main.cjs"}'
     )
     const policy = join(root, 'sandbox.sb')
+    stage = 'verify Seatbelt controls'
     await writeFile(policy, sandboxProfile(root, realpathSync(homedir()), port, null))
     execFileSync(
       seatbelt,
@@ -372,25 +384,31 @@ async function run() {
       { cwd: root, env, timeout: 5_000 }
     )
     const observer = join(root, 'observe.js')
+    stage = 'start foreground observer'
     await writeFile(observer, foregroundObserver)
     foreground = await observeForeground({ root, home: env.HOME, observer })
+    stage = 'run hidden Electron'
+    const ciArgs = ciRepro
+      ? ['--force-device-scale-factor=1', '--lang=en-US', '-AppleLanguages', '(en-US)']
+      : []
     child = spawn(
       seatbelt,
-      ['-f', policy, electron, '--no-sandbox', '--lang=en-US', root, `--user-data-dir=${userData}`],
+      ['-f', policy, electron, '--no-sandbox', root, `--user-data-dir=${userData}`, ...ciArgs],
       {
         cwd: root,
         env,
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: 'ignore'
       }
     )
-    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => log.push(chunk))
-    const deadline = setTimeout(() => child.kill('SIGKILL'), 90_000)
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 180_000)
     try {
       const [status, signal] = await once(child, 'close')
-      assert.equal(status, 0, `Hidden session renderer failed (${signal ?? status})`)
+      exit = signal ?? status
+      assert.equal(status, 0, 'Expected a successful renderer exit')
     } finally {
       clearTimeout(deadline)
     }
+    stage = 'validate fixture evidence'
     const report = JSON.parse(await readFile(join(root, 'result.json'), 'utf8'))
     assert.equal(await readFile(defaultProfile, 'utf8'), control)
     assert.equal(await readFile(canary, 'utf8'), control)
@@ -433,6 +451,38 @@ async function run() {
     foreground = undefined
     await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 })
     console.log('Desktop session, workspace, issues, realtime, and logout passed.')
+  } catch (error) {
+    diagnostics = await readFile(join(root, 'diagnostics.json'), 'utf8')
+      .then((value) => JSON.parse(value))
+      .catch(() => null)
+    const counts = Object.fromEntries(
+      [
+        '/auth/send-code',
+        '/auth/verify-code',
+        '/api/me',
+        '/api/workspaces',
+        '/api/issues/table/rows',
+        '/api/inbox/unread-summary',
+        '/fixture/push'
+      ].map((pathname) => [
+        pathname,
+        backend.calls.filter((call) => call.pathname === pathname && call.method !== 'OPTIONS')
+          .length
+      ])
+    )
+    console.error(
+      'Session failure ' +
+        JSON.stringify({
+          stage,
+          exit,
+          checks: diagnostics,
+          http: counts,
+          websocket: backend.events,
+          rejectedRequests: backend.violations.length,
+          error: error.code === 'ERR_ASSERTION' ? 'assertion-failed' : 'exception'
+        })
+    )
+    process.exitCode = 1
   } finally {
     await close(excluded)
     await backend.stop()
@@ -441,10 +491,14 @@ async function run() {
     } finally {
       await writeFile(
         join(output, 'electron.log'),
-        Buffer.concat(log)
-          .toString('utf8')
-          .replaceAll(root, '<fixture>')
-          .replaceAll(repo, '<repo>/'),
+        JSON.stringify(
+          diagnostics ??
+            (await readFile(join(root, 'diagnostics.json'), 'utf8')
+              .then((value) => JSON.parse(value))
+              .catch(() => null)),
+          null,
+          2
+        ) + '\n',
         { mode: 0o600 }
       )
       await writeFile(
@@ -471,7 +525,7 @@ async function run() {
   }
 }
 
-run().catch((error) => {
-  console.error(error.message)
+run().catch(() => {
+  console.error('Session fixture setup or cleanup failed')
   process.exitCode = 1
 })

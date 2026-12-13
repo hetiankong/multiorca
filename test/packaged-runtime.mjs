@@ -1,3 +1,4 @@
+import { processFailures } from './support/process-failures.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -20,6 +21,7 @@ import { startLoopback } from './support/loopback.mjs'
 
 const seatbelt = '/usr/bin/sandbox-exec'
 const timeout = 15_000
+const observerHeartbeatTimeout = 3_000
 const packaged =
   resolve(bundleInput) === resolve(root, defaultBundle) ? 'packaged-root' : 'packaged'
 const output = join(root, '.cache/hostproof', packaged, 'isolated-lock')
@@ -89,25 +91,38 @@ function tryConnect(port) {
 const observerSource = `
 ObjC.import('AppKit');
 ObjC.import('CoreGraphics');
-const stream = $.NSFileHandle.fileHandleWithStandardError;
+const stream = $.NSFileHandle.fileHandleWithStandardOutput;
 function emit(value) {
   stream.writeData($(JSON.stringify(value) + '\\n').dataUsingEncoding($.NSUTF8StringEncoding));
 }
 const existing = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('io.github.multiorca');
-emit({ existing: Number(existing.count) });
+let screenCapturePermission = null;
+try {
+  ObjC.bindFunction('CGPreflightScreenCaptureAccess', ['bool', []]);
+  screenCapturePermission = Boolean($.CGPreflightScreenCaptureAccess());
+} catch (_) {} // Diagnostic only. Do not request permission or capture the display.
+emit({ kind: 'startup', existing: Number(existing.count), screenCapturePermission });
 let previous = '';
+let lastReport = 0;
 while (true) {
-  const pid = Number($.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
+  const foreground = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+  const pid = !foreground || foreground.isNil() ? null : Number(foreground.processIdentifier);
   const entries = $.CGWindowListCopyWindowInfo(1, 0);
+  const windowArray = entries ? ObjC.castRefToObject(entries) : null;
+  const windowCount = windowArray && !windowArray.isNil() ? Number(windowArray.count) : null;
   const onScreen = new Set();
-  for (let index = 0; index < Number($.CFArrayGetCount(entries)); index += 1) {
+  for (let index = 0; index < windowCount; index += 1) {
     const window = ObjC.castRefToObject($.CFArrayGetValueAtIndex(entries, index));
     if (Number(ObjC.unwrap(window.objectForKey('kCGWindowLayer'))) === 0)
       onScreen.add(Number(ObjC.unwrap(window.objectForKey('kCGWindowOwnerPID'))));
   }
-  const sample = { pid, onScreen: [...onScreen].sort() };
+  const sample = { kind: 'sample', pid, windowCount, onScreen: [...onScreen].sort() };
   const encoded = JSON.stringify(sample);
-  if (encoded !== previous) emit(sample);
+  const now = Date.now();
+  if (encoded !== previous || now - lastReport >= 250) {
+    emit(sample);
+    lastReport = now;
+  }
   previous = encoded;
   $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.025));
 }
@@ -164,66 +179,113 @@ async function monitor(directory, env) {
   const child = spawn('/usr/bin/osascript', ['-l', 'JavaScript', path], {
     cwd: directory,
     env,
-    stdio: ['ignore', 'ignore', 'pipe']
+    stdio: ['ignore', 'pipe', 'pipe']
   })
-  const closed = once(child, 'close')
+  let exit, spawnError, startup, sample, lastSampleAt, candidate, observationFailure, heartbeat
+  let sampleCount = 0
+  let pending = ''
   let stderr = ''
-  let candidate
-  const samples = () =>
-    stderr
-      .trim()
-      .split('\n')
-      .flatMap((line) => {
-        try {
-          return [JSON.parse(line)]
-        } catch {
-          return []
-        }
-      })
+  function details() {
+    return {
+      existingInstances: startup?.existing ?? null,
+      screenCapturePermission: startup?.screenCapturePermission ?? null,
+      windowListAvailable: Number.isInteger(sample?.windowCount),
+      windowCount: sample?.windowCount ?? null,
+      ordinaryWindowOwnerCount: sample?.onScreen.length ?? null,
+      foregroundApplicationPresent: sample ? sample.pid !== null : null,
+      sampleCount,
+      observerExit: exit ?? null,
+      observerSpawnError: spawnError ?? null,
+      observerStderr: stderr.trim() || null
+    }
+  }
+  function failObservation(message) {
+    if (observationFailure || !candidate?.pid) return
+    observationFailure = new Error(`${message}. Observer: ${JSON.stringify(details())}`)
+    try {
+      process.kill(-candidate.pid, 'SIGTERM')
+    } catch (error) {
+      if (error.code !== 'ESRCH') candidate.kill()
+    }
+  }
+  const closed = new Promise((resolve) => {
+    child.once('close', (status, signal) => {
+      exit = { status, signal }
+      failObservation('The macOS observer exited unexpectedly')
+      resolve()
+    })
+  })
+  child.on('error', (error) => {
+    spawnError = error.message
+    failObservation('The macOS observer could not run')
+  })
   child.stderr.setEncoding('utf8').on('data', (chunk) => {
-    stderr += chunk
-    if (
-      candidate &&
-      samples().some(
-        (sample) => sample.pid === candidate.pid || sample.onScreen?.includes(candidate.pid)
-      )
-    ) {
+    stderr = (stderr + chunk).slice(-2_000)
+  })
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    const lines = (pending + chunk).split('\n')
+    pending = lines.pop()
+    for (const line of lines) {
+      let message
       try {
-        process.kill(-candidate.pid, 'SIGTERM')
-      } catch (error) {
-        if (error.code !== 'ESRCH') candidate.kill()
+        message = JSON.parse(line)
+      } catch {
+        failObservation('The macOS observer emitted invalid data')
+        continue
+      }
+      if (message.kind === 'startup') startup = message
+      if (message.kind !== 'sample') continue
+      sample = message
+      sampleCount += 1
+      lastSampleAt = Date.now()
+      if (!Number.isInteger(sample.windowCount)) {
+        failObservation('CoreGraphics stopped returning its on-screen window list')
+      } else if (
+        candidate &&
+        (sample.pid === candidate.pid || sample.onScreen.includes(candidate.pid))
+      ) {
+        failObservation('The packaged instance became visible or foreground')
       }
     }
   })
   async function stop() {
+    candidate = undefined
+    clearInterval(heartbeat)
     child.kill()
     await closed
   }
   try {
-    const first = await until(
-      'macOS foreground and window observer',
-      () => {
-        const collection = samples()
-        return collection.length > 1 && collection[1].onScreen.length > 0 && collection[0]
-      },
-      5_000
+    const deadline = Date.now() + timeout
+    while (!exit && !spawnError && Date.now() < deadline) {
+      if (startup && sample && Number.isInteger(sample.windowCount)) break
+      await delay(50)
+    }
+    assert.ok(
+      startup && Number.isInteger(sample?.windowCount) && !exit && !spawnError,
+      `The macOS observer could not establish a WindowServer sample: ${JSON.stringify(details())}`
     )
-    assert.equal(first.existing, 0, 'A MultiOrca instance is already running on this desktop')
+    assert.equal(startup.existing, 0, 'A MultiOrca instance is already running on this desktop')
   } catch (error) {
     await stop()
     throw error
   }
+  console.log(`macOS observer ready: ${JSON.stringify(details())}`)
   return {
     guard(process) {
       candidate = process
+      heartbeat = setInterval(() => {
+        if (Date.now() - lastSampleAt > observerHeartbeatTimeout)
+          failObservation('The macOS observer stopped sending window and foreground samples')
+      }, 500)
     },
-    assertHidden(pid) {
-      assert.equal(child.exitCode, null, 'The desktop observer exited unexpectedly')
+    assertHidden() {
+      if (observationFailure) throw observationFailure
       assert.ok(
-        samples().every((sample) => sample.pid !== pid && !sample.onScreen?.includes(pid)),
-        'The packaged instance became visible or foreground'
+        !exit && Date.now() - lastSampleAt <= observerHeartbeatTimeout,
+        `The macOS observer is unavailable: ${JSON.stringify(details())}`
       )
     },
+    details,
     stop
   }
 }
@@ -421,6 +483,7 @@ async function run() {
   let reserved = true
   let watcher, child, closed, cdp, failure
   let logs = ''
+  const fatal = processFailures()
   try {
     await mkdir(output, { recursive: true, mode: 0o700 })
     for (const dir of [join(home, '.multica'), temp, userData])
@@ -453,7 +516,12 @@ async function run() {
         ...common,
         fixturePort: fixture.port,
         debuggerPort: reservation.port,
-        executables: [bundle.binary, ...bundle.helperBinaries]
+        executables: [
+          bundle.binary,
+          ...bundle.helperBinaries,
+          bundle.crashpad,
+          bundle.crashpadLauncher
+        ]
       })
     )
     runInSandbox(
@@ -483,6 +551,11 @@ async function run() {
       env,
       sandbox
     )
+    // Exercise the exact executable path with the UI policy *before* launching Electron.
+    // Electron's crashReporter.start spawns this separately from the regular Helper apps.
+    runInSandbox(uiPolicy, bundle.crashpadLauncher, ['--version'], env, sandbox)
+    result.checks.crashpadExecutable = true
+    console.log('Verified the signed Crashpad helper under the packaged test policy.')
     result.checks.sandbox = {
       isolatedWrite: true,
       externalReadWriteDenied: true,
@@ -538,6 +611,7 @@ async function run() {
     watcher.guard(child)
     for (const stream of [child.stdout, child.stderr])
       stream.setEncoding('utf8').on('data', (chunk) => {
+        fatal.observe(stream, chunk)
         logs = (logs + chunk).slice(-25_000)
       })
     const launch = new AbortController()
@@ -545,7 +619,8 @@ async function run() {
       until(
         'the candidate DevTools listener',
         () => {
-          watcher.assertHidden(child.pid)
+          watcher.assertHidden()
+          if (fatal.reason) throw new Error(fatal.reason)
           return /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[a-f0-9-]+)/.exec(
             logs
           )?.[1]
@@ -561,10 +636,12 @@ async function run() {
     assert.equal(Number(new URL(address).port), reservation.port)
     result.checks.singleInstanceStartup = await verifyPackagedLock(userData, temp, child.pid)
     cdp = await connectCdp(address)
-    result.checks.ui = await verifyUI(cdp, fixture, result.screenshots, () =>
-      watcher.assertHidden(child.pid)
-    )
-    result.checks.foreground = { hidden: true, candidateBecameForeground: false }
+    result.checks.ui = await verifyUI(cdp, fixture, result.screenshots, watcher.assertHidden)
+    result.checks.foreground = {
+      hidden: true,
+      candidateBecameForeground: false,
+      ...watcher.details()
+    }
     assert.deepEqual(fixture.forbidden, [])
     result.requests = fixture.requests
   } catch (error) {
@@ -584,10 +661,14 @@ async function run() {
     }
     if (child?.pid && watcher) {
       try {
-        watcher.assertHidden(child.pid)
+        watcher.assertHidden()
       } catch (error) {
         failure ??= error
       }
+    }
+    if (child) {
+      result.checks.childProcesses = { fatal: fatal.reason ?? null }
+      if (fatal.reason) failure ??= new Error(fatal.reason)
     }
     await watcher?.stop()
     await denied.close()
@@ -616,6 +697,7 @@ async function run() {
     await writeFile(join(output, 'electron.log'), redact(logs), { mode: 0o600 })
   }
   if (failure) throw new Error(result.error)
+  console.log('Packaged process log checked for child crashes and Crashpad startup failures.')
   console.log('Packaged CLI and hidden workspace acceptance passed.')
 }
 

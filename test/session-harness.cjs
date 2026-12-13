@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { renameSync, writeFileSync } = require('node:fs')
 const { readFile, writeFile } = require('node:fs/promises')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
@@ -10,6 +11,33 @@ const fixture = require('./arguments.json')
 const transitions = []
 const badges = []
 let guest
+const startedAt = Date.now()
+const diagnosticsPath = join(fixture.root, 'diagnostics.json')
+let phase = 'electron-bootstrap'
+let renderGone = false
+let locale = 'unknown'
+let deviceScale = null
+const waitBudget = 40_000
+
+function checkpoint(nextPhase, outcome = 'running') {
+  phase = nextPhase
+  const pending = diagnosticsPath + '.tmp'
+  writeFileSync(
+    pending,
+    JSON.stringify({
+      phase,
+      outcome,
+      elapsedMs: Date.now() - startedAt,
+      renderGone,
+      locale,
+      deviceScale
+    }),
+    { mode: 0o600 }
+  )
+  renameSync(pending, diagnosticsPath)
+}
+
+checkpoint('electron-bootstrap')
 
 assert.equal(process.env.ORCA_BACKGROUND_LAUNCH, '1')
 assert.equal(process.cwd(), fixture.root)
@@ -60,28 +88,24 @@ function renderer(fn, ...args) {
 }
 
 async function waitFor(label, fn, ...args) {
-  const deadline = Date.now() + 14_000
-  let result
+  return waitForCondition(label, () => renderer(fn, ...args).catch(() => false))
+}
+
+async function waitForCondition(label, check) {
+  checkpoint(label)
+  const deadline = Date.now() + waitBudget
   do {
-    result = await renderer(fn, ...args).catch(() => false)
+    const result = await check()
     if (result) return result
     await delay(100)
   } while (Date.now() < deadline)
-  const observation = await renderer(() => ({
-    text: document.body.innerText.slice(0, 1800),
-    links: Array.from(document.querySelectorAll('a[href]'), (a) => a.getAttribute('href')).slice(
-      0,
-      25
-    ),
-    labels: Array.from(document.querySelectorAll('button[aria-label]'), (b) =>
-      b.getAttribute('aria-label')
-    ).slice(0, 30)
-  })).catch(() => null)
-  throw new Error(`Timed out waiting for ${label}. Renderer: ${JSON.stringify(observation)}`)
+  const error = new Error('Session step timed out')
+  error.code = 'SESSION_STEP_TIMEOUT'
+  throw error
 }
 
-async function expectText(text) {
-  await waitFor(text, (value) => document.body.innerText.includes(value), text)
+async function expectText(label, text) {
+  await waitFor(label, (value) => document.body.innerText.includes(value), text)
 }
 
 async function clickIssueLink(identifier) {
@@ -102,6 +126,7 @@ async function clickIssueLink(identifier) {
 async function fillAndSignIn() {
   await waitFor('email login', () => !!document.querySelector('form input[type=email]'))
   assert.equal(await renderer(() => localStorage.getItem('multica_token')), null)
+  checkpoint('email-form-submission')
   await renderer((email) => {
     const input = document.querySelector('form input[type=email]')
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, email)
@@ -109,6 +134,7 @@ async function fillAndSignIn() {
   }, fixture.email)
   await renderer(() => document.querySelector('form input[type=email]').form.requestSubmit())
   await waitFor('one-time code entry', () => !!document.querySelector('input[data-input-otp]'))
+  checkpoint('one-time-code-submission')
   await renderer((code) => {
     const input = document.querySelector('input[data-input-otp]')
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, code)
@@ -123,7 +149,9 @@ async function fillAndSignIn() {
 
 async function loadIssueList() {
   await waitFor('workspace-switcher trigger', () => {
-    const trigger = document.querySelector('button[aria-label="Switch workspace"]')
+    const trigger = Array.from(document.querySelectorAll('button[aria-label]')).find((button) =>
+      /^(Switch workspace|切换工作区|切換工作區)$/i.test(button.getAttribute('aria-label') ?? '')
+    )
     if (!trigger) return false
     trigger.click()
     return true
@@ -144,7 +172,17 @@ async function loadIssueList() {
     },
     fixture.workspace
   )
-  await expectText(fixture.issue.title)
+  await expectText('issue list rendered', fixture.issue.title)
+}
+
+function connectionState() {
+  return renderer(
+    async (url) =>
+      (
+        await fetch(url + '/fixture/connection-state', { signal: AbortSignal.timeout(5_000) })
+      ).json(),
+    fixture.hostConfig.apiUrl
+  ).catch(() => null)
 }
 
 async function draftAndRealtime() {
@@ -195,30 +233,51 @@ async function draftAndRealtime() {
     draft
   )
 
+  // A fast composer can finish before a slow runner authenticates the first
+  // socket. Prove the original session is connected before intentionally
+  // destroying that renderer, so both connections are actually exercised.
+  const beforeReload = await waitForCondition('WebSocket authenticated before reload', async () => {
+    const state = await connectionState()
+    return state?.active === 1 && state
+  })
+  checkpoint('reload persisted comment draft')
   guest.webContents.reload()
-  await expectText(fixture.issue.title)
+  await expectText('issue detail reloaded', fixture.issue.title)
   await waitFor(
     'the comment draft restored in the editor after reload',
     (selector, text) => document.querySelector(selector)?.textContent?.includes(text),
     editor,
     draft
   )
+  const afterReload = await waitForCondition(
+    'replacement WebSocket authenticated after reload',
+    async () => {
+      const state = await connectionState()
+      return (
+        state?.active === 1 &&
+        state.authenticated > beforeReload.authenticated &&
+        state.closed >= beforeReload.authenticated &&
+        state
+      )
+    }
+  )
   await waitFor(
     'the mock to signal an authenticated WebSocket',
     async ({ url, token }) => {
       const response = await fetch(url + '/fixture/push', {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + token }
+        headers: { Authorization: 'Bearer ' + token },
+        signal: AbortSignal.timeout(5_000)
       })
       return response.ok
     },
     { url: fixture.hostConfig.apiUrl, token: fixture.token }
   )
-  await expectText(fixture.updatedTitle)
-  return { draftPersistedAfterReload: true, realtimeIssueUpdated: true }
+  await expectText('realtime issue title rendered', fixture.updatedTitle)
+  return { afterReload, draftPersistedAfterReload: true, realtimeIssueUpdated: true }
 }
 
-async function signOut() {
+async function signOut(afterReload) {
   await waitFor('account menu trigger', () => {
     const trigger = Array.from(document.querySelectorAll('button[aria-label]')).find((button) =>
       /^(Account|账户|账号|帳戶)$/i.test(button.getAttribute('aria-label') ?? '')
@@ -229,7 +288,7 @@ async function signOut() {
   })
   await waitFor('account sign-out command', () => {
     const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find((node) =>
-      /^(Sign out|退出登录|登出)$/i.test(node.textContent?.trim() ?? '')
+      /^(Sign out|退出登录|退出登入|登出)$/i.test(node.textContent?.trim() ?? '')
     )
     if (!item) return false
     item.click()
@@ -248,36 +307,44 @@ async function signOut() {
     ),
     null
   )
-  await waitFor(
-    'the realtime socket closed while Electron is still running',
-    async (url) => {
-      const state = await (await fetch(url + '/fixture/connection-state')).json()
-      return state.active === 0 && state.closed >= 2
-    },
-    fixture.hostConfig.apiUrl
-  )
-  const profileConfig = JSON.parse(await readFile(join(fixture.profileDir, 'config.json'), 'utf8'))
-  assert.equal(profileConfig.server_url, fixture.hostConfig.apiUrl)
-  assert.ok(
-    !Object.hasOwn(profileConfig, 'token'),
-    'Logout retained the synthetic daemon credential'
-  )
-  await assert.rejects(readFile(join(fixture.profileDir, '.desktop-user-id')), { code: 'ENOENT' })
+  await waitForCondition('signed-out WebSocket closed before app exit', async () => {
+    const state = await connectionState()
+    return state?.active === 0 && state.closed >= afterReload.authenticated
+  })
+  await waitForCondition('signed-out profile credential and sidecar erased', async () => {
+    const config = JSON.parse(await readFile(join(fixture.profileDir, 'config.json'), 'utf8'))
+    assert.equal(config.server_url, fixture.hostConfig.apiUrl)
+    if (Object.hasOwn(config, 'token')) return false
+    try {
+      await readFile(join(fixture.profileDir, '.desktop-user-id'))
+      return false
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      return true
+    }
+  })
 }
 
 async function run() {
+  checkpoint('wait for Electron and mount')
   await app.whenReady()
   assert.equal(app.getPath('home'), process.env.HOME)
   assert.equal(app.getPath('userData'), fixture.userData)
-  const parent = new BrowserWindow({ show: false, focusable: false, skipTaskbar: true })
+  const parent = new BrowserWindow({
+    show: false,
+    focusable: false,
+    skipTaskbar: true,
+    width: 1440,
+    height: 930,
+    useContentSize: true
+  })
   await require(join(fixture.desktop, 'out/main/index.js')).start({
     parent,
     configPath: fixture.configPath,
     mount(window) {
       guest = window
-      guest.webContents.on('console-message', (details) => {
-        if (/websocket|\bnetworkerror\b/i.test(details.message ?? ''))
-          console.error(details.message)
+      guest.webContents.on('render-process-gone', () => {
+        renderGone = true
       })
       window.view.setBounds({ x: 0, y: 0, width: 1440, height: 930 })
       parent.contentView.addChildView(window.view)
@@ -298,6 +365,22 @@ async function run() {
     () => window.desktopAPI?.runtimeConfig
   )
   assert.deepEqual(rendererConfig, { ok: true, config: fixture.hostConfig })
+  const surface = await waitFor('login renderer locale and scale', () => {
+    if (!document.querySelector('form input[type=email]')) return false
+    return {
+      locale: ['en', 'zh-Hans', 'zh-Hant'].includes(document.documentElement.lang)
+        ? document.documentElement.lang
+        : 'other',
+      deviceScale: devicePixelRatio
+    }
+  })
+  locale = surface.locale
+  deviceScale = surface.deviceScale
+  if (fixture.ciRepro) {
+    assert.equal(locale, 'en')
+    assert.equal(deviceScale, 1)
+  }
+  checkpoint('excluded loopback still blocked')
   assert.equal(
     await renderer(
       (port) =>
@@ -313,11 +396,10 @@ async function run() {
   )
   await fillAndSignIn()
   await loadIssueList()
-  const realtime = await draftAndRealtime()
-  const badgeDeadline = Date.now() + 5_000
-  while (!badges.includes(1) && Date.now() < badgeDeadline) await delay(100)
-  assert.ok(badges.includes(1), `Unread count did not reach the host: ${JSON.stringify(badges)}`)
-  await signOut()
+  const { afterReload, ...realtime } = await draftAndRealtime()
+  await waitForCondition('unread badge received', () => badges.includes(1))
+  await signOut(afterReload)
+  checkpoint('hidden native window and no activation')
   assert.deepEqual(
     BrowserWindow.getAllWindows().map((win) => [win.isVisible(), win.isFocused()]),
     [[false, false]]
@@ -334,15 +416,27 @@ async function run() {
       signedOutViaAccountMenu: true,
       websocketClosedBeforeAppExit: true,
       logoutPurgedDraftAndDaemonCredential: true,
-      hiddenWindow: true
+      hiddenWindow: true,
+      locale,
+      deviceScale
     })
   )
 }
 
 run().then(
-  () => app.exit(0),
+  () => {
+    checkpoint('completed', 'passed')
+    app.exit(0)
+  },
   (error) => {
-    console.error(error.stack ?? error)
+    checkpoint(
+      phase,
+      error.code === 'SESSION_STEP_TIMEOUT'
+        ? 'timeout'
+        : error.code === 'ERR_ASSERTION'
+          ? 'assertion-failed'
+          : 'exception'
+    )
     app.exit(1)
   }
 )

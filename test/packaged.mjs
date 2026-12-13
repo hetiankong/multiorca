@@ -95,6 +95,22 @@ export async function inspectBundle(bundle = bundleInput) {
   const helpers = []
   const nestedFrameworks = []
   const helperBinaries = []
+  const crashpadLauncher = join(
+    frameworks,
+    'Electron Framework.framework',
+    'Helpers',
+    'chrome_crashpad_handler'
+  )
+  const crashpad = await realpath(crashpadLauncher)
+  const frameworkVersions = join(frameworks, 'Electron Framework.framework', 'Versions')
+  assert.ok(
+    crashpad.startsWith(frameworkVersions + '/') &&
+      crashpad.endsWith('/Helpers/chrome_crashpad_handler')
+  )
+  executable(crashpad)
+  arm64(crashpad)
+  const crashpadSignature = signature(crashpad)
+  assert.equal(crashpadSignature.identifier, 'chrome_crashpad_handler')
   for (const entry of await readdir(frameworks)) {
     const path = join(frameworks, entry)
     if (entry.endsWith('.app')) {
@@ -247,6 +263,8 @@ export async function inspectBundle(bundle = bundleInput) {
     directory,
     binary,
     helperBinaries,
+    crashpad,
+    crashpadLauncher,
     orcaCli,
     multicaCli,
     static: {
@@ -260,6 +278,7 @@ export async function inspectBundle(bundle = bundleInput) {
       nestedFrameworks,
       embeddedApps,
       signedTools,
+      crashpadSignature,
       fuses,
       sealedAsarHeaderMatches: true,
       packagedHostMatchesSource: true,

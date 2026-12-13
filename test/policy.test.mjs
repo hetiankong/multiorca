@@ -118,3 +118,25 @@ test('release comparison independently handles current, changed and missing rele
   }))
   assert.ok(missing.every((r) => r.latest === null))
 })
+
+test('a surviving UI cannot mask a forked child failure, even after log rotation', async () => {
+  const { processFailures } = await import('./support/process-failures.mjs')
+  const guard = processFailures()
+  guard.observe('stderr', '[example:FA')
+  guard.observe('stdout', 'UI ready')
+  guard.observe(
+    'stderr',
+    'TAL:crashpad/util/posix/spawn_subprocess.cc] posix_spawnp chrome_crashpad_handler: Operation not permitted'
+  )
+  guard.observe('stderr', 'normal output'.repeat(6000))
+  assert.ok(guard.reason)
+  const secondary = processFailures()
+  secondary.observe(
+    'stderr',
+    'ERROR:crashpad/util/file/file_io.cc] ReadExactly: expected 8, observed 0'
+  )
+  assert.ok(secondary.reason)
+  const ok = processFailures()
+  ok.observe('stdout', 'Verified the signed Crashpad helper under the packaged test policy.')
+  assert.equal(ok.reason, undefined)
+})
