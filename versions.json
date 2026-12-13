@@ -1,0 +1,18 @@
+{
+  "orca": {
+    "repo": "stablyai/orca",
+    "tag": "v1.4.309",
+    "commit": "6c21a7f1b26fa222553c9dbaffd73342982b6369",
+    "sha256": "c35f196aa9754652bb46b29dd206eb31c1210957586316475afe448be8e3d2f9",
+    "pnpm": "12.18.0",
+    "bun": "1.4.4"
+  },
+  "multica": {
+    "repo": "multica-ai/multica",
+    "tag": "v0.15.0",
+    "commit": "2e230d5e40549caa4ccafa71fb444274dfaccfbd",
+    "sha256": "ad680f84ba299f7832761ef980df983a2fac2ab00794d2e35d3a0ba7d54df16e",
+    "pnpm": "10.28.2",
+    "cliSha256": "1a2e17c7ca9688d9bc737e0a99d3f93a89ded324458e4f5f39f8fed6581c17e8"
+  }
+}
