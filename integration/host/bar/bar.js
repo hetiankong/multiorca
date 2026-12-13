@@ -2,6 +2,10 @@
 const $ = (id) => document.getElementById(id)
 const request = window.multiOrca.request
 const labels = {
+  check: ['Check upstream', '检查上游版本'],
+  checking: ['Checking GitHub…', '正在查询 GitHub…'],
+  current: ['Up to date', '已是最新正式版'],
+  unavailable: ['Check failed', '查询失败'],
   tray: ['Show Multica in the menu bar', '在菜单栏显示 Multica'],
   client: ['Client', '客户端'],
   idle: ['Idle', '空闲'],
@@ -75,6 +79,31 @@ function render(s) {
   }
   $('shade').hidden = !s.panel
 }
+$('check').onclick = async () => {
+  const button = $('check')
+  button.disabled = true
+  $('release-info').textContent = t('checking')
+  try {
+    const entries = await request('check')
+    $('release-info').textContent =
+      entries
+        .map(
+          ({ name, installed, latest }) =>
+            name +
+            ' · ' +
+            (!latest
+              ? t('unavailable')
+              : latest === installed
+                ? t('current')
+                : installed + ' → ' + latest)
+        )
+        .join('   /   ') || t('unavailable')
+  } catch {
+    $('release-info').textContent = t('unavailable')
+  } finally {
+    button.disabled = false
+  }
+}
 for (const button of document.querySelectorAll('button[data-mode]'))
   button.onclick = () => request('mode', button.dataset.mode)
 $('ratio').oninput = () => request('ratio', Number($('ratio').value) / 100)
@@ -89,7 +118,7 @@ $('shade').onclick = (event) => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') request('close')
   if (event.key === 'Tab' && !$('shade').hidden) {
-    const controls = $('shade').querySelectorAll('button,input')
+    const controls = $('shade').querySelectorAll('button:not([hidden]),input,select')
     if (event.shiftKey && document.activeElement === controls[0]) {
       event.preventDefault()
       controls[controls.length - 1].focus()

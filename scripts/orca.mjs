@@ -44,6 +44,23 @@ export function integrateOrca() {
       once(s, "'Application Support', 'orca'", "'Application Support', 'MultiOrca'"),
     'resources/darwin/bin/orca': (s) =>
       once(s, 'ELECTRON="$CONTENTS/MacOS/Orca"', 'ELECTRON="$CONTENTS/MacOS/MultiOrca"'),
+    'src/main/index.ts': (s) =>
+      "import { join as multiPath } from 'node:path'\n" +
+      once(
+        s,
+        "  app.on('open-url', (event, url) => {",
+        [
+          "  app.on('open-url', (event, url) => {",
+          "    if (url.startsWith('multiorca://')) {",
+          '      const base = app.isPackaged ? process.resourcesPath : app.getAppPath()',
+          "      if (require(multiPath(base, 'multiorca', 'host.cjs')).route(url)) {",
+          '        event.preventDefault()',
+          '        requestDesktopActivation()',
+          '      }',
+          '      return',
+          '    }'
+        ].join('\n')
+      ),
     'src/main/window/createMainWindow.ts': (s) =>
       "import { join as integrationPath } from 'node:path'\nimport { getKnownLocalDaemonPid } from '../memory/local-daemon-pid'\n" +
       once(

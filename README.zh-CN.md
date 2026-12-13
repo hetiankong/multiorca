@@ -39,8 +39,10 @@ npm run package
 
 如果原版客户端已经在本机接任务，可以保持新运行时停止。MultiOrca 的 Multica 运行时默认关闭自动启动。需要它接任务时，登录后点击“本地运行时”，确认工作区和设备后再启动。启用后，Agent 可访问当前用户能使用的文件和开发工具。
 
+也可以通过 `multiorca://orca`、`multiorca://multica` 或 `multiorca://split` 打开对应视图。桌面模式支持直接进入指定页面，例如 `multiorca://split/issues` 打开分屏和工单列表。可选页面为 `issues`、`inbox`、`agents`、`projects`、`runtimes`。
+
 ## 版本与许可
 
-两个官方版本分别锁定在 [versions.json](versions.json)。安装并登录 GitHub CLI 后可运行 `npm run upstream` 对比正式发布版。更新经过构建和测试后再安装，官方客户端的自动更新器不会覆盖 MultiOrca。
+两个官方版本分别锁定在 [versions.json](versions.json)。点击设置里的“检查上游版本”可按需查询 GitHub，不会自动下载安装。安装并登录 GitHub CLI 后也可运行 `npm run upstream` 对比正式发布版。更新经过构建和测试后再安装，官方客户端的自动更新器不会覆盖 MultiOrca。
 
 MultiOrca 是独立社区项目。原创集成代码使用 [MIT](LICENSE)，上游组件保留[各自许可](third_party/)。Multica 的界面标识、托管、商业嵌入及 EE 组件另有条款。项目不运营托管服务，与两个官方项目均无隶属关系。

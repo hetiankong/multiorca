@@ -81,3 +81,40 @@ test('build inputs are commits, not floating source refs', () => {
   }
   assert.match(lock.multica.cliSha256, /^[0-9a-f]{64}$/)
 })
+
+test('deep links select known views and do not accept arbitrary URLs', () => {
+  assert.deepEqual(policy.deepLink('multiorca://split/issues'), {
+    mode: 'split',
+    command: 'go-issues'
+  })
+  assert.deepEqual(policy.deepLink('multiorca://orca'), { mode: 'orca', command: null })
+  for (const input of [
+    'orca://open',
+    'multiorca://orca/agents',
+    'multiorca://multica/other',
+    'multiorca://multica?token=anything',
+    'multiorca://split/file/path',
+    'https://multiorca.example.org'
+  ]) {
+    assert.equal(policy.deepLink(input), null)
+  }
+})
+
+test('release comparison independently handles current, changed and missing releases', async () => {
+  const { compare } = await import('../integration/host/releases.cjs')
+  const results = await compare(lock, async (url, options) => {
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.redirect, 'error')
+    return {
+      ok: true,
+      json: async () => ({ tag_name: url.includes('/orca/') ? lock.orca.tag : 'v999.0.1' })
+    }
+  })
+  assert.equal(results[0].latest, results[0].installed)
+  assert.equal(results[1].latest, 'v999.0.1')
+  const missing = await compare(lock, async () => ({
+    ok: true,
+    json: async () => ({ tag_name: 'v1.2.3', draft: true })
+  }))
+  assert.ok(missing.every((r) => r.latest === null))
+})

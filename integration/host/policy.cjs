@@ -58,4 +58,12 @@ function safeState(raw = {}) {
     ratio: Number.isFinite(raw?.ratio) ? Math.min(0.72, Math.max(0.28, raw.ratio)) : 0.5
   }
 }
-module.exports = { modes, shortcut, layout, serverConfig, safeState, endpoint }
+function deepLink(input) {
+  const match =
+    /^multiorca:\/\/(orca|multica|split)(?:\/(inbox|issues|agents|projects|runtimes)?)?$/.exec(
+      input
+    )
+  if (!match || (match[2] && match[1] === 'orca')) return null
+  return { mode: match[1], command: match[2] ? 'go-' + match[2] : null }
+}
+module.exports = { deepLink, modes, shortcut, layout, serverConfig, safeState, endpoint }

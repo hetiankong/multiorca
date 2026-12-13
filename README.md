@@ -32,6 +32,8 @@ Open the ZIP in `dist/` and move **MultiOrca.app** to Applications. The local bu
 | Split view | Control + Command + 3 |
 | Previous / next view | Control + Command + ← / → |
 
+MultiOrca also recognizes `multiorca://orca`, `multiorca://multica` and `multiorca://split`. To open a specific Desktop page, use a route such as `multiorca://split/issues`. The supported destinations are `issues`, `inbox`, `agents`, `projects` and `runtimes`.
+
 ### Choose how Multica runs
 
 - **Desktop** uses the upstream desktop interface, bundled CLI, native file dialogs, voice engine, issue windows, and unread notifications. The right-hand settings button lets you select endpoints and enable the optional Multica menu bar item.
@@ -43,7 +45,7 @@ If another app already runs your Multica tasks, leave the new runtime stopped. M
 
 [versions.json](versions.json) pins source commits, archive checksums and the Multica CLI checksum. The host is built from Orca, with a separately compiled Multica desktop view. Both maintain their own runtime protocols. The build preserves product branding and uses its own application ID. Neither official updater can replace the combined client.
 
-Use `npm run upstream` with GitHub CLI to check releases. See [CONTRIBUTING.md](CONTRIBUTING.md) for upgrading one side, reproducing a build and running integration tests. See the [test matrix](docs/compatibility.md) for what has been verified and what still needs a real account or device.
+Use **Check upstream** in the settings panel to compare installed versions with GitHub releases on demand. The check does not download installers. The command-line equivalent is `npm run upstream` with GitHub CLI. See [CONTRIBUTING.md](CONTRIBUTING.md) for upgrading one side, reproducing a build and running integration tests. See the [test matrix](docs/compatibility.md) for what has been verified and what still needs a real account or device.
 
 ## Licensing
 

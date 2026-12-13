@@ -16,7 +16,8 @@
     "test:host": "node test/host-sandbox.mjs",
     "test:session": "node test/session.mjs",
     "test:daemon": "node test/daemon.mjs",
-    "test:integration": "npm run test:host && npm run test:session && npm run test:daemon && npm run smoke"
+    "test:integration": "npm run test:host && npm run test:session && npm run test:daemon && npm run smoke",
+    "test:packaged": "node test/packaged-runtime.mjs"
   },
   "engines": {
     "node": ">=22"

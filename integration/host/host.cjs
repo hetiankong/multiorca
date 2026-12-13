@@ -8,7 +8,16 @@ const versions = require('./versions.json')
 const background = process.env.ORCA_BACKGROUND_LAUNCH === '1'
 const barEntry = join(__dirname, 'bar/index.html')
 const barURL = pathToFileURL(barEntry).href
-let current, desktop
+let current, desktop, pending
+const { deepLink } = require('./policy.cjs')
+const { compare } = require('./releases.cjs')
+exports.route = (url) => {
+  const action = deepLink(url)
+  if (!action) return false
+  if (current && !current.win.isDestroyed()) current.open(action)
+  else pending = action
+  return true
+}
 function updates() {
   if (!background) void shell.openExternal('https://github.com/hetiankong/multiorca/releases')
 }
@@ -172,6 +181,11 @@ class Host {
     this.report({ failed: true })
     this.resize()
   }
+  open({ mode, command }) {
+    this.change(mode)
+    if (command && this.client === 'desktop')
+      void this.ensure().then((controller) => controller?.command(command))
+  }
   reveal() {
     if (this.state.mode === 'orca') this.change('multica')
     if (!background && !this.win.isDestroyed()) {
@@ -276,6 +290,9 @@ class Host {
         this.resize()
         this.focus()
         return
+      case 'check':
+        if (!this.state.panel || background) return []
+        return compare(versions)
       case 'project':
         return updates()
       case 'tray':
@@ -315,5 +332,10 @@ class Host {
 exports.attach = (win, orcaPid) => {
   if (current && !current.win.isDestroyed()) return
   current = new Host(win, orcaPid)
-  if (current.state.mode !== 'orca') current.change(current.state.mode)
+  if (pending) {
+    const opening = pending
+    pending = null
+    current.open(opening)
+  } else if (current.state.mode !== 'orca') current.change(current.state.mode)
+  else if (current.state.tray && current.client === 'desktop') void current.ensure()
 }

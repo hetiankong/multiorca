@@ -1,11 +1,17 @@
 import { writeFileSync, renameSync } from 'node:fs'
 import { capture, cliName, archiveUrl, lock, path, fetchFile } from './lib.mjs'
 
-const write = process.argv.includes('--write')
+const args = process.argv.slice(2)
+const write = args.includes('--write')
+const sides = Object.keys(lock)
+const selected = args.filter((a) => sides.includes(a))
+if (args.some((a) => !sides.includes(a) && !['--strict', '--write'].includes(a)))
+  throw new Error('Usage: npm run upstream -- [orca|multica] [--write] [--strict]')
 const next = structuredClone(lock)
 const api = (route) => JSON.parse(capture('gh', ['api', route]))
 const changed = []
 for (const [key, pin] of Object.entries(next)) {
+  if (selected.length && !selected.includes(key)) continue
   const release = api('repos/' + pin.repo + '/releases/latest')
   const tag = release.tag_name
   if (!/^v\d+\.\d+\.\d+$/.test(tag) || release.prerelease || release.draft)
