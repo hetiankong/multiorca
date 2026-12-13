@@ -1,7 +1,50 @@
 # MultiOrca
 
-An independent macOS client combining [Orca](https://github.com/stablyai/orca) and [Multica](https://github.com/multica-ai/multica). The integration targets Apple Silicon and tracks both upstream releases in [versions.json](versions.json).
+[简体中文](README.zh-CN.md) · [Build and update guide](CONTRIBUTING.md) · [Compatibility](docs/compatibility.md)
 
-This repository contains integration code and build recipes. It does not host a Multica service. Builds use official source archives with pinned checksums. The integration is MIT-licensed. Upstream code, brands and assets remain subject to their own terms, including the [Multica License](https://github.com/multica-ai/multica/blob/v0.15.0/LICENSE) and [EE terms](https://github.com/multica-ai/multica/blob/v0.15.0/packages/ee/LICENSE).
+Use [Orca](https://github.com/stablyai/orca) and [Multica](https://github.com/multica-ai/multica) in the same macOS window. Keep a terminal running on the left while you read an issue on the right, or give either workspace the full window. Switching keeps both renderers alive.
 
-**Development status:** the first integrated build is in progress.
+![Split mode with an Orca terminal and the Multica sign-in screen](docs/split.svg)
+
+*The preview shows the three Chromium surfaces at their measured positions in a hidden 1440 × 900 test window. It uses a disposable terminal and an empty sign-in form.*
+
+## First run
+
+MultiOrca is an independent, source-built preview for **Apple Silicon Macs**. You need the Xcode Command Line Tools, Node.js 22.16 or newer with npm, and Git. Allow several GB for both upstream trees and the build toolchain.
+
+```sh
+git clone https://github.com/hetiankong/multiorca.git
+cd multiorca
+npm run setup
+npm run package
+```
+
+Open the ZIP in `dist/` and move **MultiOrca.app** to Applications. The local build uses an ad hoc signature. There is no Developer ID signature or Apple notarization. Only run software you have independently verified.
+
+1. Complete Orca onboarding. MultiOrca keeps its own workspaces and settings.
+2. Select **Multica**. By default it reads the endpoint settings from `~/.multica/desktop.json` if present, or connects to Multica Cloud. Sign in separately.
+3. Select **Split** and drag the toolbar slider. Double-click the slider for a 50/50 split.
+
+| Action | Shortcut |
+| --- | --- |
+| Orca | Control + Command + 1 |
+| Multica | Control + Command + 2 |
+| Split view | Control + Command + 3 |
+| Previous / next view | Control + Command + ← / → |
+
+### Choose how Multica runs
+
+- **Desktop** uses the upstream desktop interface, bundled CLI, native file dialogs, voice engine, issue windows, and unread notifications. The right-hand settings button lets you select endpoints and enable the optional Multica menu bar item.
+- **Web** opens a configured website in a separate browser session without desktop privileges or a local daemon. Choose it under **Settings → Client**, save, and restart. Use a working Multica web deployment, not an API-only endpoint.
+
+If another app already runs your Multica tasks, leave the new runtime stopped. MultiOrca defaults to automatic start off. To run tasks locally, sign in and use **Local runtime**. Check the correct machine and workspace before enabling agents. A local runtime can use the files and developer tools available to your account.
+
+## Upstream policy
+
+[versions.json](versions.json) pins source commits, archive checksums and the Multica CLI checksum. The host is built from Orca, with a separately compiled Multica desktop view. Both maintain their own runtime protocols. The build preserves product branding and uses its own application ID. Neither official updater can replace the combined client.
+
+Use `npm run upstream` with GitHub CLI to check releases. See [CONTRIBUTING.md](CONTRIBUTING.md) for upgrading one side, reproducing a build and running integration tests. See the [test matrix](docs/compatibility.md) for what has been verified and what still needs a real account or device.
+
+## Licensing
+
+The original integration code is [MIT](LICENSE). The build includes [Orca](third_party/Orca-LICENSE) and is built on [Multica](https://github.com/multica-ai/multica). Their respective [licenses and notices](third_party/) apply to the upstream components. Multica has additional conditions for branding, hosting and commercial embedding, and separate EE terms. This repository does not operate a hosted service or grant a license to redistribute third-party components commercially. MultiOrca is not endorsed by either upstream project.
