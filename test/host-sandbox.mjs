@@ -23,6 +23,7 @@ const electron = join(orca, 'node_modules/electron/dist/Electron.app/Contents/Ma
 const entry = join(orca, 'multiorca-test.cjs')
 const output = join(repo, '.cache/hostproof')
 const quitTimeout = 75_000
+const ciParity = process.env.MULTIORCA_HOST_CI_PARITY === '1'
 
 async function observeForeground(root, env) {
   const script = join(root, 'observe.js')
@@ -160,7 +161,7 @@ async function run() {
     async function launch(mode, paths) {
       await writeFile(
         join(root, 'arguments.json'),
-        JSON.stringify({ mode, origin, output, ...paths })
+        JSON.stringify({ mode, origin, output, ciParity, ...paths })
       )
       const child = spawn(
         electron,
@@ -189,6 +190,7 @@ async function run() {
         }
       )
       candidates.push(child.pid)
+      logs.push(Buffer.from(`\nHost ${mode} harness (${ciParity ? 'English, 1x' : 'system display profile'})\n`))
       for (const pipe of [child.stdout, child.stderr]) pipe.on('data', (chunk) => logs.push(chunk))
       const exited = once(child, 'close')
       const deadline = setTimeout(() => child.kill('SIGKILL'), quitTimeout)

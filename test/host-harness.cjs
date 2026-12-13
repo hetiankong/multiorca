@@ -14,6 +14,9 @@ assert.ok(fixture && process.env.ORCA_BACKGROUND_LAUNCH === '1')
 const options = require(join(fixture, 'arguments.json'))
 assert.equal(homedir(), options.home)
 assert.equal(app.commandLine.hasSwitch('no-sandbox'), false)
+if (options.ciParity) {
+  app.getPreferredSystemLanguages = () => ['en-US']
+}
 app.setActivationPolicy('accessory')
 app.setAppPath(__dirname)
 for (const key of ['home', 'temp', 'appData', 'userData', 'sessionData']) {
@@ -91,6 +94,12 @@ app.on('browser-window-created', (_event, window) => {
   window.on('focus', () => violations.push('focused window'))
 })
 
+let phase = 'fixture startup'
+function begin(label) {
+  phase = label
+  console.log(`Host ${options.mode}: ${label}`)
+}
+
 async function waitFor(label, probe, timeout = 8_000) {
   const deadline = Date.now() + timeout
   let last
@@ -106,10 +115,20 @@ async function waitFor(label, probe, timeout = 8_000) {
   throw new Error(`Timed out waiting for ${label} (${String(last)})`)
 }
 
-const evaluate = (view, expression) => view.executeJavaScript(expression)
+async function evaluate(view, expression, label = expression.slice(0, 100)) {
+  try {
+    return await view.executeJavaScript(expression)
+  } catch (cause) {
+    throw new Error(`Renderer ${view.id} failed to evaluate ${label}: ${cause.message}`, { cause })
+  }
+}
 async function command(view, method, params = {}) {
-  if (!view.debugger.isAttached()) view.debugger.attach('1.3')
-  return view.debugger.sendCommand(method, params)
+  try {
+    if (!view.debugger.isAttached()) view.debugger.attach('1.3')
+    return await view.debugger.sendCommand(method, params)
+  } catch (cause) {
+    throw new Error(`Renderer ${view.id} failed ${method}: ${cause.message}`, { cause })
+  }
 }
 
 async function screenshot(view, name) {
@@ -124,16 +143,30 @@ async function screenshot(view, name) {
 }
 
 async function click(view, selector) {
-  const position = await evaluate(
-    view,
-    `(() => {
-    const element = document.querySelector(${JSON.stringify(selector)});
-    if (!element) throw new Error('Missing target');
-    const box = element.getBoundingClientRect();
-    if (!box.width || !box.height) throw new Error('Invisible target');
-    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-  })()`
-  )
+  const position = await waitFor(`clickable ${selector} in renderer ${view.id}`, async () => {
+    const target = await evaluate(
+      view,
+      `(() => {
+        const element = document.querySelector(${JSON.stringify(selector)});
+        if (!element) return { reason: 'missing' };
+        if (element.matches(':disabled') || element.closest('[inert], [aria-disabled=true]'))
+          return { reason: 'disabled or inert' };
+        if (getComputedStyle(element).visibility !== 'visible') return { reason: 'CSS visibility' };
+        const box = element.getBoundingClientRect();
+        if (!box.width || !box.height) return { reason: 'hidden or no layout bounds' };
+        const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
+        const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
+        if (right <= left || bottom <= top) return { reason: 'outside the viewport' };
+        const x = (left + right) / 2, y = (top + bottom) / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (!element.contains(hit)) return { reason: 'covered by ' + (hit?.id || hit?.tagName || 'another surface') };
+        return { point: { x, y } };
+      })()`,
+      `the click target ${selector}`
+    )
+    if (!target.point) throw new Error(`${selector} is ${target.reason}`)
+    return target.point
+  })
   await command(view, 'Input.dispatchMouseEvent', {
     ...position,
     type: 'mousePressed',
@@ -155,6 +188,54 @@ function key(view, keyCode, modifiers = []) {
 
 const barVisible = (view, selector) =>
   evaluate(view, `!document.querySelector(${JSON.stringify(selector)}).hidden`)
+
+function waitForDialog(bar, shown, label = shown ? 'the settings dialog' : 'settings dismissal') {
+  return waitFor(label, () =>
+    evaluate(bar, `(async () => {
+      const state = await window.multiOrca?.request('state');
+      return state?.panel === ${shown} && document.querySelector('#shade')?.hidden === ${!shown};
+    })()`, label)
+  )
+}
+
+function waitForMode(bar, expected) {
+  return waitFor(`the rendered ${expected} workspace`, () =>
+    evaluate(bar, `(async () => {
+      const state = await window.multiOrca?.request('state');
+      const selected = document.querySelector('button[data-mode][aria-pressed="true"]');
+      return state?.mode === ${JSON.stringify(expected)} && selected?.dataset.mode === state.mode;
+    })()`, `${expected} workspace state and toolbar selection`)
+  )
+}
+
+function waitForFocus(view, selector) {
+  return waitFor(`focus on ${selector}`, () =>
+    evaluate(view, `document.activeElement === document.querySelector(${JSON.stringify(selector)})`)
+  )
+}
+
+async function verifyPresentation(view) {
+  const presentation = await evaluate(
+    view,
+    '({ language: document.documentElement.lang, scale: devicePixelRatio })'
+  )
+  if (options.ciParity) assert.deepEqual(presentation, { language: 'en', scale: 1 })
+  return presentation
+}
+
+async function emulateCiScale(view) {
+  if (!options.ciParity) return
+  // Override the scale only. Zero dimensions keep the viewport tied to its native view bounds.
+  await command(view, 'Emulation.setDeviceMetricsOverride', {
+    width: 0,
+    height: 0,
+    mobile: false,
+    deviceScaleFactor: 1
+  })
+  await waitFor(`emulated 1x CSS scale in renderer ${view.id}`, () =>
+    evaluate(view, 'devicePixelRatio === 1')
+  )
+}
 
 function createFixtureWindow() {
   return new BrowserWindow({
@@ -198,17 +279,15 @@ async function run() {
   const orca = win.webContents
   const { attach } = require(join(app.getAppPath(), 'multiorca/host.cjs'))
   await win.loadFile(join(fixture, 'blank.html'))
+  await emulateCiScale(orca)
   attach(win)
   const getBar = () =>
     win.contentView.children.find((view) => view.webContents?.getURL().endsWith('/bar/index.html'))
   const bar = (await waitFor('the production toolbar', getBar)).webContents
   const barState = () => evaluate(bar, "window.multiOrca?.request('state')")
-  await waitFor('the Orca button', () =>
-    evaluate(
-      bar,
-      "document.querySelector('button[data-mode=orca]').getAttribute('aria-pressed') === 'true'"
-    )
-  )
+  begin('Desktop toolbar and anonymous sign-in')
+  await waitForMode(bar, 'orca')
+  await emulateCiScale(bar)
   assert.equal((await barState()).source, 'desktop')
   const systemLanguage = app.getPreferredSystemLanguages()[0] || app.getLocale()
   assert.equal(
@@ -217,7 +296,7 @@ async function run() {
   )
   await screenshot(bar, 'toolbar')
   await click(bar, 'button[data-mode=multica]')
-  await waitFor('Multica mode', async () => (await barState()).mode === 'multica')
+  await waitForMode(bar, 'multica')
   const guestChild = await waitFor('the production desktop view', () =>
     win.contentView.children.find((view) =>
       view.webContents?.getURL().endsWith('/desktop/out/renderer/index.html')
@@ -230,16 +309,19 @@ async function run() {
       "document.readyState === 'complete' && !!window.desktopAPI && !!document.querySelector('input[type=email]') && /Multica/.test(document.body.innerText)"
     )
   await waitFor('the anonymous desktop login UI', loginVisible)
+  await emulateCiScale(guest)
+  if (options.ciParity) {
+    assert.match(await evaluate(guest, 'document.body.innerText'), /sign in to multica/i)
+  }
   await screenshot(guest, 'multica-login')
   const guestUrl = guest.getURL()
   const barUrl = bar.getURL()
   const blankUrl = orca.getURL()
   const currentConfig = (await barState()).config
   const configOverride = join(options.userData, 'Multica', 'server.json')
-  const report = { checks: [] }
+  const report = { checks: [], presentation: await verifyPresentation(bar) }
   const layoutBounds = () => guestChild.getBounds()
-  const mode = async (expected) =>
-    waitFor(`${expected} mode`, async () => (await barState()).mode === expected)
+  const mode = (expected) => waitForMode(bar, expected)
   const splitText = async () => {
     const { inset, width, zoom } = await evaluate(
       orca,
@@ -248,8 +330,9 @@ async function run() {
     return { inset, width, zoom }
   }
 
+  begin('desktop settings, IPC validation, and source override')
   await click(bar, '#prefs')
-  await waitFor('the settings dialog', () => barVisible(bar, '#shade'))
+  await waitForDialog(bar, true)
   await screenshot(bar, 'settings')
   assert.equal(
     await evaluate(bar, "document.querySelector('input[name=apiUrl]').value"),
@@ -291,13 +374,15 @@ async function run() {
   assert.deepEqual((await barState()).config, currentConfig)
   await assert.rejects(fs.access(configOverride), { code: 'ENOENT' })
   key(bar, 'Escape')
-  await waitFor('Escape dismisses settings', async () => !(await barVisible(bar, '#shade')))
+  await waitForDialog(bar, false, 'Escape dismisses settings')
   const rejectedWhileClosed = await evaluate(
     bar,
     "window.multiOrca.request('save', null).then(() => false, error => /Settings are closed/.test(error.message))"
   )
   assert.equal(rejectedWhileClosed, true)
+  begin('reopen desktop settings and persist the tray preference')
   await click(bar, '#prefs')
+  await waitForDialog(bar, true, 'the reopened settings dialog')
   const stateFile = join(options.userData, 'multiorca.json')
   await click(bar, '#tray')
   await waitFor('enabled tray preference', async () => {
@@ -310,14 +395,19 @@ async function run() {
     return !(await barState()).tray && !saved.tray
   })
   await click(bar, '#close')
+  await waitForDialog(bar, false)
   report.checks.push(
     'Settings validation, saved override, restart boundary, default reset, Escape, and persisted tray preference'
   )
 
+  begin('type the anonymous draft and exercise the desktop split layout')
   const draft = 'draft@example.invalid'
   await click(guest, 'input[type=email]')
+  await waitForFocus(guest, 'input[type=email]')
   await command(guest, 'Input.insertText', { text: draft })
-  assert.equal(await evaluate(guest, "document.querySelector('input[type=email]').value"), draft)
+  await waitFor('the draft input value', async () =>
+    (await evaluate(guest, "document.querySelector('input[type=email]').value")) === draft
+  )
   await evaluate(orca, "window.fixtureSession = { editor: 'unsaved' }")
   const [width, height] = win.getContentSize()
   assert.deepEqual(layoutBounds(), { x: 0, y: 44, width, height: height - 44 })
@@ -327,6 +417,7 @@ async function run() {
   await screenshot(guest, 'split-multica')
   await screenshot(bar, 'split-toolbar')
   await click(bar, '#ratio')
+  await waitForFocus(bar, '#ratio')
   key(bar, 'End')
   await waitFor('maximum split ratio', async () => (await barState()).ratio === 0.72)
   assert.equal(layoutBounds().x, Math.round(width * 0.72))
@@ -375,6 +466,7 @@ async function run() {
   report.checks.push(
     'Hidden workspace click and shortcut dispatch, split ratio and resizing, current view and draft retention'
   )
+  begin('desktop zoom in, out, and reset')
   const zoom = { orca: orca.getZoomLevel(), before: guest.getZoomLevel() }
   key(guest, '=', ['meta'])
   await waitFor('Multica zoom in', () => guest.getZoomLevel() > zoom.before)
@@ -390,6 +482,7 @@ async function run() {
   report.checks.push('Multica zoom in, out, reset, and Orca zoom independence')
   console.log('Multica zoom increment:', zoom.increment)
 
+  begin('desktop isolation, navigation limits, and toolbar IPC')
   const marker = 'http://blocked.invalid'
   const endpointRejected = await evaluate(
     guest,
@@ -418,20 +511,21 @@ async function run() {
   // A browser-process navigation bypasses the UI guard. The bar still cannot
   // invoke its IPC handler from any other document with the same preload.
   await bar.loadURL(blankUrl)
+  await waitFor('the toolbar preload on the untrusted document', () =>
+    evaluate(bar, `location.href === ${JSON.stringify(blankUrl)} && !!window.multiOrca`)
+  )
   const wrongDocumentRejected = await evaluate(
     bar,
     "window.multiOrca.request('state').then(() => false, error => /Unexpected toolbar sender/.test(error.message))"
   )
   assert.equal(wrongDocumentRejected, true)
   await bar.loadURL(barUrl)
-  await waitFor(
-    'toolbar IPC after restoring the trusted document',
-    async () => (await barState()).mode === 'split'
-  )
+  await mode('split')
   report.checks.push(
     'Isolated preload APIs, isolated sessions, navigation guard, wrong-document IPC, and endpoint rejection'
   )
 
+  begin('blocked desktop load and recovery through Retry')
   const loadingEvents = []
   for (const name of ['did-start-navigation', 'did-fail-load', 'did-finish-load']) {
     guest.on(name, () => {
@@ -441,7 +535,7 @@ async function run() {
     })
   }
   failDesktop = true
-  const failureEvent = once(guest, 'did-fail-load')
+  const failureEvent = once(guest, 'did-fail-load', { signal: AbortSignal.timeout(8_000) })
   guest.reload()
   const [, failureCode, , failedUrl, mainFrame] = await failureEvent
   assert.equal(failureCode, -20)
@@ -460,9 +554,15 @@ async function run() {
   )
   await screenshot(bar, 'load-failure')
   failDesktop = false
+  const retryStart = loadingEvents.length
   await click(bar, '#retry')
+  await waitFor('Retry finishes a new desktop navigation', () =>
+    loadingEvents.slice(retryStart).some(({ name }) => name === 'did-finish-load')
+  )
   await waitFor('login UI recovered after Retry', loginVisible)
-  await waitFor('Retry clears failure overlay', async () => !(await barVisible(bar, '#failure')))
+  await waitFor('Retry clears failure overlay', async () =>
+    (await barState()).failed === false && !(await barVisible(bar, '#failure'))
+  )
   assert.equal(await evaluate(orca, 'window.fixtureSession.editor'), 'unsaved')
   await screenshot(guest, 'recovered-login')
   report.loadingEvents = loadingEvents.map(({ name, toolbarHeight }) => ({ name, toolbarHeight }))
@@ -496,6 +596,7 @@ async function run() {
 }
 
 async function runWeb() {
+  begin('Web-only toolbar, settings, and session')
   allowWebRequest(session.defaultSession)
   const win = createFixtureWindow()
   const { attach } = require(join(app.getAppPath(), 'multiorca/host.cjs'))
@@ -514,7 +615,11 @@ async function runWeb() {
     return value?.client === 'web' && value
   })
   assert.equal(state.source, 'personal')
+  await waitForMode(bar, 'orca')
+  await emulateCiScale(bar)
+  const presentation = await verifyPresentation(bar)
   await click(bar, '#prefs')
+  await waitForDialog(bar, true)
   await waitFor(
     'Web-specific settings',
     async () =>
@@ -526,7 +631,9 @@ async function runWeb() {
   )
   await screenshot(bar, 'web-settings')
   await click(bar, '#close')
+  await waitForDialog(bar, false)
   await click(bar, 'button[data-mode=multica]')
+  await waitForMode(bar, 'multica')
   const address = options.origin + '/web-client'
   const view = (
     await waitFor('the anonymous Web guest', () =>
@@ -536,6 +643,7 @@ async function runWeb() {
   await waitFor('Web guest visibly loaded', () =>
     evaluate(view, "document.querySelector('h1').textContent === 'Anonymous Web fixture'")
   )
+  await emulateCiScale(view)
   await waitFor('the Web status and unread badge', async () => {
     const value = await barState()
     return value.status === 'web' && value.count === 4
@@ -561,9 +669,12 @@ async function runWeb() {
   await waitFor('one Web zoom increment', () => view.getZoomLevel() === 0.5)
   key(view, '0', ['meta'])
   await waitFor('Web zoom reset', () => view.getZoomLevel() === 0)
+  begin('Web-only same-origin navigation and the external navigation guard')
   await click(view, 'a')
   const next = options.origin + '/web-next'
-  await waitFor('same-origin Web navigation', () => view.getURL() === next)
+  await waitFor('same-origin Web navigation', () =>
+    evaluate(view, `location.href === ${JSON.stringify(next)} && document.readyState === 'complete'`)
+  )
   await evaluate(view, "void location.assign('https://blocked.invalid/')")
   await delay(100)
   assert.equal(view.getURL(), next)
@@ -576,6 +687,7 @@ async function runWeb() {
     JSON.stringify({
       guest: web,
       orca,
+      presentation,
       desktopModuleLoaded: false,
       cliVersionProbes: versionProbes,
       hidden: true,
@@ -592,7 +704,7 @@ app
   .then(
     () => app.exit(0),
     (error) => {
-      console.error(error.stack)
+      console.error(`Host ${options.mode} failed during ${phase}: ${error.stack ?? error.message}`)
       app.exit(1)
     }
   )

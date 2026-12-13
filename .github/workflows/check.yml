@@ -13,12 +13,13 @@ jobs:
   contracts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
       - run: npm test
       - run: npm run upstream
         env:
@@ -28,12 +29,27 @@ jobs:
     needs: contracts
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
       - run: npm run setup
-      - run: npm run package
-      - run: npm run test:integration
+      - id: build
+        run: npm run package
+      - name: Check Chromium sandbox and both view types
+        run: npm run test:host
+      - name: Exercise sign-in, WebSockets and sign-out
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: npm run test:session
+      - name: Verify CLI and daemon recovery
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: npm run test:daemon
+      - name: Exercise full workspace switching and PTY continuity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: npm run smoke
+      - name: Verify the packaged application and its production single-instance lock
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: npm run test:packaged
