@@ -307,10 +307,13 @@ async function connectCdp(address) {
   const send = (method, params = {}, sessionId) =>
     new Promise((resolve, reject) => {
       const id = ++next
-      const timer = setTimeout(() => {
-        waiting.delete(id)
-        reject(new Error(`Timed out calling ${method}`))
-      }, 5_000)
+      const timer = setTimeout(
+        () => {
+          waiting.delete(id)
+          reject(new Error(`Timed out calling ${method}`))
+        },
+        method === 'Page.captureScreenshot' ? 45_000 : 10_000
+      )
       waiting.set(id, { timer, resolve, reject })
       socket.send(JSON.stringify({ id, method, params, sessionId }))
     })
@@ -351,6 +354,11 @@ async function surface(cdp, suffix) {
       }
     },
     async capture(name) {
+      console.log('Capturing packaged surface:', name)
+      await until('a non-empty viewport for ' + name, () =>
+        evaluate("document.readyState === 'complete' && innerWidth > 0 && innerHeight > 0")
+      )
+
       const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true })
       const bytes = Buffer.from(data, 'base64')
       assert.ok(bytes.length > 1_000)
@@ -380,6 +388,9 @@ async function verifyUI(cdp, fixture, capture, hidden) {
     )
     capture.push(await bar.capture('packaged-settings.png'))
     await bar.click('#close')
+    await until('settings dismissed before capturing Orca', () =>
+      bar.evaluate("document.querySelector('#shade').hidden && innerHeight === 44")
+    )
   }
   const settings = await until('the isolated Orca preferences', () =>
     orca.evaluate(
