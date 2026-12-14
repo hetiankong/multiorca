@@ -4,6 +4,7 @@ const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { modes, layout, shortcut, safeState } = require('./policy.cjs')
 const { connection, save, load, atomicJson, login } = require('./connection.cjs')
+const { WorkspacePins } = require('./workspaces.cjs')
 const versions = require('./versions.json')
 const background = process.env.ORCA_BACKGROUND_LAUNCH === '1'
 const barEntry = join(__dirname, 'bar/index.html')
@@ -37,6 +38,7 @@ const hooks = {
   hide: () => current?.change('orca'),
   key: (e, input, wc) => current?.key(e, input, wc),
   badge: (count) => current?.report({ count }),
+  workspaces: (snapshot, apiUrl) => current?.workspaces(snapshot, apiUrl),
   status: (status) => current?.report({ status }),
   login: (url, callback) => login(current.win, url, callback)
 }
@@ -61,12 +63,18 @@ class Host {
     this.client = conn.client || 'desktop'
     this.config = conn.config
     const raw = load(this.file, {})
+    const pinsFile = join(app.getPath('userData'), 'Multica', 'workspace-pins.json')
+    this.pins = new WorkspacePins(conn.config.apiUrl, load(pinsFile, {}), (data) =>
+      atomicJson(pinsFile, data)
+    )
     this.state = {
       ...safeState(raw),
       tray: raw?.tray === true,
       client: this.client,
       orcaPid: null,
       panel: false,
+      picker: false,
+      workspaces: this.pins.view,
       count: 0,
       status: 'ready',
       failed: false,
@@ -153,7 +161,11 @@ class Host {
     const wc = window.webContents
     let navigationFailed = false
     wc.on('did-start-navigation', (_event, _url, inPlace, main) => {
-      if (main && !inPlace) navigationFailed = false
+      if (main && !inPlace) {
+        navigationFailed = false
+        if (this.client === 'desktop')
+          this.workspaces({ status: this.config.apiUrl ? 'loading' : 'unavailable' })
+      }
     })
     wc.on('did-finish-load', () => {
       // Chromium finishes its own error page after did-fail-load, too.
@@ -176,8 +188,26 @@ class Host {
     if (!this.win.isDestroyed() && !this.bar.webContents.isDestroyed())
       this.bar.webContents.send('multiorca:state', this.state)
   }
+  workspaces(snapshot, apiUrl) {
+    if (this.client !== 'desktop') return
+    const workspaces = this.pins.receive(snapshot, apiUrl)
+    this.report(workspaces.status === 'ready' ? { workspaces } : { workspaces, count: 0 })
+  }
+  selectWorkspace(id) {
+    const target = this.pins.target(id)
+    const wc = this.guest?.webContents
+    if (this.client !== 'desktop' || !target || !wc || wc.isDestroyed()) return
+    if (this.state.mode === 'orca') this.change('multica')
+    else {
+      this.report({ picker: false, panel: false })
+      this.resize()
+      if (!background) wc.focus()
+    }
+    wc.send('multiorca:workspaces:select', target)
+  }
   fail(error) {
     if (error) console.error('[MultiOrca] Multica startup failed:', error.message)
+    this.workspaces({ status: 'unavailable' })
     this.report({ failed: true })
     this.resize()
   }
@@ -217,7 +247,7 @@ class Host {
   }
   change(mode) {
     if (!modes.includes(mode)) return
-    this.report({ mode, panel: false })
+    this.report({ mode, panel: false, picker: false })
     this.resize()
     this.persist()
     if (mode !== 'orca') void this.ensure().then(() => this.focus())
@@ -225,23 +255,24 @@ class Host {
   }
   focus() {
     if (background || this.win.isDestroyed()) return
-    const wc = this.state.panel
-      ? this.bar.webContents
-      : this.state.mode === 'multica'
-        ? this.guest?.webContents
-        : this.win.webContents
+    const wc =
+      this.state.panel || this.state.picker
+        ? this.bar.webContents
+        : this.state.mode === 'multica'
+          ? this.guest?.webContents
+          : this.win.webContents
     if (wc && !wc.isDestroyed()) wc.focus()
   }
   resize() {
     if (this.win.isDestroyed()) return
     const [width, height] = this.win.getContentSize()
-    const { mode, ratio, failed, panel } = this.state
+    const { mode, ratio, failed, panel, picker } = this.state
     const { top, left, guest } = layout(width, height, mode, ratio)
     this.bar.setBounds({
       x: 0,
       y: 0,
       width,
-      height: panel || (failed && mode !== 'orca') ? height : top
+      height: panel || picker || (failed && mode !== 'orca') ? height : top
     })
     if (this.guest && !this.guest.webContents.isDestroyed()) {
       const view = this.guest.view
@@ -277,6 +308,24 @@ class Host {
         return this.state
       case 'mode':
         return this.change(value)
+      case 'workspace-menu':
+        if (this.client !== 'desktop') return
+        this.report({ picker: !this.state.picker, panel: false })
+        this.resize()
+        this.focus()
+        if (this.state.picker) void this.ensure()
+        return
+      case 'pin-workspace':
+        if (this.client !== 'desktop') return false
+        try {
+          if (!this.pins.toggle(value)) return false
+          this.report({ workspaces: this.pins.view })
+          return true
+        } catch {
+          return false
+        }
+      case 'select-workspace':
+        return this.selectWorkspace(value)
       case 'ratio':
         if (typeof value === 'number' && value >= 0.28 && value <= 0.72) {
           this.report({ ratio: value })
@@ -286,7 +335,7 @@ class Host {
         return
       case 'close':
       case 'prefs':
-        this.report({ panel: action === 'prefs' && !this.state.panel })
+        this.report({ panel: action === 'prefs' && !this.state.panel, picker: false })
         this.resize()
         this.focus()
         return
@@ -337,5 +386,6 @@ exports.attach = (win, orcaPid) => {
     pending = null
     current.open(opening)
   } else if (current.state.mode !== 'orca') current.change(current.state.mode)
-  else if (current.state.tray && current.client === 'desktop') void current.ensure()
+  else if (current.client === 'desktop' && (current.state.tray || current.pins.warmStart))
+    void current.ensure()
 }

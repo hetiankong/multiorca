@@ -157,11 +157,31 @@ export function integrateMultica() {
       'export function getAppVersion() { return ' +
       JSON.stringify(lock.multica.tag.slice(1)) +
       ' }\n',
-    'preload/index.ts': preload
+    'preload/index.ts': preload,
+    'renderer/src/platform/workspace-window-bridge.tsx': (s) => {
+      const anchor = 'const activeWorkspaceSlug = useTabStore((s) => s.activeWorkspaceSlug);'
+      return (
+        'import { useMultiOrcaWorkspaces } from "./multiorca-workspaces";\n' +
+        once(
+          once(
+            s,
+            'const { workspaces } = useWorkspaceList(',
+            'const { workspaces, ready, unavailable } = useWorkspaceList('
+          ),
+          anchor,
+          anchor +
+            '\n  useMultiOrcaWorkspaces(workspaces, ready, unavailable, activeWorkspaceSlug);'
+        )
+      )
+    }
   }
   patch('multica', Object.fromEntries(Object.entries(edits).map(([f, edit]) => [prefix + f, edit])))
   copyFileSync(
     path('integration/desktop/runtime.ts'),
     join(desktop, 'src/main/multiorca-runtime.ts')
+  )
+  copyFileSync(
+    path('integration/desktop/workspaces.ts'),
+    join(desktop, 'src/renderer/src/platform/multiorca-workspaces.ts')
   )
 }

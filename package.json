@@ -1,6 +1,6 @@
 {
   "name": "multiorca",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Native Orca and Multica workspaces in one macOS window",
   "license": "MIT",

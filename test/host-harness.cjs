@@ -7,6 +7,7 @@ const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { homedir } = require('node:os')
 const { setTimeout: delay } = require('node:timers/promises')
+const { isDeepStrictEqual } = require('node:util')
 const { app, BrowserWindow, session, shell, utilityProcess } = require('electron')
 
 const fixture = process.env.MULTIORCA_HOST_FIXTURE
@@ -191,20 +192,28 @@ const barVisible = (view, selector) =>
 
 function waitForDialog(bar, shown, label = shown ? 'the settings dialog' : 'settings dismissal') {
   return waitFor(label, () =>
-    evaluate(bar, `(async () => {
+    evaluate(
+      bar,
+      `(async () => {
       const state = await window.multiOrca?.request('state');
       return state?.panel === ${shown} && document.querySelector('#shade')?.hidden === ${!shown};
-    })()`, label)
+    })()`,
+      label
+    )
   )
 }
 
 function waitForMode(bar, expected) {
   return waitFor(`the rendered ${expected} workspace`, () =>
-    evaluate(bar, `(async () => {
+    evaluate(
+      bar,
+      `(async () => {
       const state = await window.multiOrca?.request('state');
       const selected = document.querySelector('button[data-mode][aria-pressed="true"]');
       return state?.mode === ${JSON.stringify(expected)} && selected?.dataset.mode === state.mode;
-    })()`, `${expected} workspace state and toolbar selection`)
+    })()`,
+      `${expected} workspace state and toolbar selection`
+    )
   )
 }
 
@@ -269,6 +278,297 @@ async function rendererProof(view) {
   return { type: metric.type, sandboxed: metric.sandboxed, exposed }
 }
 
+function captureWorkspaceHooks() {
+  const desktop = require(join(desktopRoot, 'out/main/index.js'))
+  const start = desktop.start
+  let host
+  let synthetic = false
+  desktop.start = (hooks) => {
+    host = hooks
+    const liveHooks = Object.create(hooks)
+    liveHooks.workspaces = (...args) => {
+      if (!synthetic) hooks.workspaces?.(...args)
+    }
+    return start(liveHooks)
+  }
+  return {
+    publish(snapshot) {
+      assert.equal(
+        typeof host?.workspaces,
+        'function',
+        'Desktop did not receive the workspace hook'
+      )
+      synthetic = true
+      host.workspaces(snapshot)
+    },
+    restore() {
+      synthetic = false
+      desktop.start = start
+    }
+  }
+}
+
+const workspaceFixtures = [
+  { id: 'design', name: '产品设计', slug: 'product-design' },
+  { id: 'community', name: '社区运营', slug: 'community' },
+  { id: 'engineering', name: '技术研发', slug: 'engineering' },
+  { id: 'research', name: '秋季用户研究与体验改进计划', slug: 'autumn-user-research' },
+  { id: 'library', name: '城市公共图书馆数字服务项目', slug: 'library-services' },
+  { id: 'archive', name: '社区文化档案整理与线上展示', slug: 'community-archive' },
+  { id: 'publication', name: '年度学习成果专题出版工作室', slug: 'annual-publication' }
+]
+
+async function verifyWorkspacePins({ win, orca, bar, guestChild, bridge, barState }) {
+  begin('Desktop workspace picker, pins, account boundaries, and narrow toolbar')
+  const guest = guestChild.webContents
+  const send = guest.send
+  const selections = []
+  guest.send = function (channel, ...args) {
+    if (channel === 'multiorca:workspaces:select') {
+      selections.push(args[0])
+      return
+    }
+    return send.call(this, channel, ...args)
+  }
+  const pinSelector = (id) => `#workspace-list [data-pin="${id}"]`
+  const tabSelector = (id) => `#workspace-tabs button[data-workspace="${id}"]`
+  const readWorkspaces = async () => (await barState()).workspaces
+  const picker = (opened) =>
+    waitFor(
+      opened ? 'workspace picker opens' : 'workspace picker closes',
+      async () =>
+        (await barState()).picker === opened &&
+        (await barVisible(bar, '#workspace-picker')) === opened
+    )
+  const waitPins = (expected) =>
+    waitFor(`fixed workspaces ${expected.join(', ') || '(empty)'}`, async () =>
+      isDeepStrictEqual((await readWorkspaces()).pins, expected)
+    )
+  const waitCurrent = (id) =>
+    waitFor(`current pinned workspace ${id}`, () =>
+      evaluate(
+        bar,
+        `document.querySelector('#workspace-tabs [aria-current="true"]')?.dataset.workspace === ${JSON.stringify(id)}`
+      )
+    )
+  const ready = async (accountId, items, activeId) => {
+    bridge.publish({ status: 'ready', accountId, items, activeId })
+    await waitFor(`the workspace list for ${accountId}`, async () => {
+      const current = await readWorkspaces()
+      return (
+        current.status === 'ready' &&
+        current.activeId === activeId &&
+        isDeepStrictEqual(current.items, items)
+      )
+    })
+  }
+  const togglePin = async (id, expected) => {
+    await click(bar, pinSelector(id))
+    await waitPins(expected)
+    await picker(true)
+  }
+  const select = async (selector, id, oldId, mode) => {
+    const count = selections.length
+    const views = win.contentView.children.length
+    await click(bar, selector)
+    await waitFor(`Desktop selection for ${id}`, () => selections.length > count)
+    assert.deepEqual(selections.slice(count), [{ accountId: 'synthetic', id }])
+    await waitForMode(bar, mode)
+    await picker(false)
+    assert.equal(
+      (await readWorkspaces()).activeId,
+      oldId,
+      'The active workspace changed before Desktop confirmed it'
+    )
+    await waitCurrent(oldId)
+    await ready('synthetic', workspaceFixtures, id)
+    await waitCurrent(id)
+    assert.equal(
+      win.contentView.children.length,
+      views,
+      'Workspace selection spawned an extra view'
+    )
+    assert.equal(guestChild.webContents.id, guest.id)
+  }
+  const clearWorkspaceUi = async (status) => {
+    bridge.publish({ status })
+    await waitFor(`${status} clears the current workspace and visible pins`, async () => {
+      const current = await readWorkspaces()
+      return (
+        current.status === status &&
+        !current.activeId &&
+        !current.pins.length &&
+        !current.items.length &&
+        (await evaluate(
+          bar,
+          "!document.querySelector('#workspace-tabs [data-workspace], #workspace-list [data-select], #workspace-list [data-pin]')"
+        ))
+      )
+    })
+  }
+  const [first, second, third] = workspaceFixtures.map(({ id }) => id)
+
+  try {
+    win.setContentSize(1360, 800)
+    await waitFor('the wide toolbar layout', () => evaluate(bar, 'innerWidth === 1360'))
+    await ready('synthetic', workspaceFixtures, first)
+    await waitPins([])
+    await click(bar, '#workspace-menu')
+    await picker(true)
+    const pinLeft = () =>
+      evaluate(
+        bar,
+        "document.querySelector('#workspace-list [data-pin]').getBoundingClientRect().left"
+      )
+    const firstPosition = await pinLeft()
+    await togglePin(first, [first])
+    await togglePin(second, [first, second])
+    await togglePin(third, [first, second, third])
+    assert.equal(await pinLeft(), firstPosition, 'The pin column moved between clicks')
+    await waitCurrent(first)
+    await waitFor('all three short names fit in their pin order', async () => {
+      const tabIds = await evaluate(
+        bar,
+        `Array.from(document.querySelectorAll('#workspace-tabs [data-workspace]'))
+        .filter((button) => button.getBoundingClientRect().width)
+        .map((button) => button.dataset.workspace)`
+      )
+      return isDeepStrictEqual(tabIds, [first, second, third])
+    })
+    await screenshot(bar, 'workspace-picker')
+    await evaluate(bar, "document.querySelector('#workspace-list [data-select]').focus()")
+    key(bar, 'Down')
+    key(bar, 'Right')
+    await waitFor('keyboard navigation to the next pin', () =>
+      evaluate(bar, `document.activeElement?.dataset.pin === ${JSON.stringify(second)}`)
+    )
+    key(bar, 'Escape')
+    await picker(false)
+    await waitPins([first, second, third])
+    assert.deepEqual(selections, [], 'Pinning and Escape dispatched a workspace selection')
+    await screenshot(bar, 'toolbar-pins')
+
+    await click(bar, 'button[data-mode="orca"]')
+    await waitForMode(bar, 'orca')
+    await select(tabSelector(second), second, first, 'multica')
+    await click(bar, 'button[data-mode="split"]')
+    await waitForMode(bar, 'split')
+    const splitBounds = guestChild.getBounds()
+    await click(bar, '#workspace-menu')
+    await picker(true)
+    await select(`#workspace-list [data-select="${third}"]`, third, second, 'split')
+    assert.deepEqual(
+      guestChild.getBounds(),
+      splitBounds,
+      'Workspace selection changed the split bounds'
+    )
+
+    await click(bar, '#workspace-menu')
+    await picker(true)
+    await togglePin(first, [second, third])
+    const pins = [second, third]
+    for (const { id } of workspaceFixtures.slice(3)) {
+      pins.push(id)
+      await togglePin(id, pins)
+    }
+    key(bar, 'Escape')
+    await picker(false)
+    await waitPins(pins)
+
+    win.setContentSize(780, 680)
+    await waitFor('the narrow toolbar layout', () => evaluate(bar, 'innerWidth === 780'))
+    await waitFor('workspace overflow at a narrow width', () =>
+      evaluate(
+        bar,
+        "document.querySelector('#workspace-overflow')?.getBoundingClientRect().width > 0"
+      )
+    )
+    const layout = await evaluate(
+      bar,
+      `(() => {
+      const elements = [...document.querySelectorAll(
+        '#brand, #tools button, #tools input, nav button[data-mode], #workspace-menu, #workspace-overflow, #workspace-tabs button[data-workspace]'
+      )].filter((element) => {
+        const box = element.getBoundingClientRect();
+        return box.width && box.height;
+      });
+      const outside = [], covered = [], overlap = [];
+      for (const [index, element] of elements.entries()) {
+        const box = element.getBoundingClientRect();
+        const name = element.id || element.dataset.mode || element.dataset.workspace;
+        if (box.left < -1 || box.right > innerWidth + 1) outside.push(name);
+        const hit = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+        if (element.matches('button, input') && !element.contains(hit)) covered.push(name);
+        for (const other of elements.slice(index + 1)) {
+          const rect = other.getBoundingClientRect();
+          if (Math.min(box.right, rect.right) - Math.max(box.left, rect.left) > 1 &&
+              Math.min(box.bottom, rect.bottom) - Math.max(box.top, rect.top) > 1)
+            overlap.push([name, other.id || other.dataset.mode || other.dataset.workspace]);
+        }
+      }
+      return { outside, covered, overlap, visiblePins: elements.filter((element) => element.dataset.workspace).length };
+    })()`
+    )
+    assert.deepEqual(layout.outside, [], 'A narrow toolbar control extends outside the viewport')
+    assert.deepEqual(layout.covered, [], 'A narrow toolbar control is covered')
+    assert.deepEqual(layout.overlap, [], 'Narrow toolbar controls overlap')
+    assert.ok(layout.visiblePins < pins.length, 'Overflow did not replace excess tabs')
+    assert.equal(guestChild.getBounds().width + guestChild.getBounds().x, 780)
+    await waitFor('the narrow Orca pane remains in the split', async () => {
+      const actual = await evaluate(
+        orca,
+        `(() => {
+        const style = getComputedStyle(document.body);
+        const rightEdge = document.body.getBoundingClientRect().right + parseFloat(style.marginRight);
+        return { rightEdge, rightInset: parseFloat(style.right) };
+      })()`
+      )
+      const expected = guestChild.getBounds()
+      return actual.rightEdge === expected.x && actual.rightInset === expected.width
+    })
+    await click(bar, '#workspace-overflow')
+    await picker(true)
+    key(bar, 'Escape')
+    await picker(false)
+
+    win.setContentSize(1360, 800)
+    await waitFor('the restored wide toolbar layout', () => evaluate(bar, 'innerWidth === 1360'))
+    const otherItems = [{ id: second, name: '港口观察', slug: 'harbor-observation' }]
+    await clearWorkspaceUi('loading')
+    await ready('another-synthetic', otherItems, second)
+    await waitPins([])
+    await click(bar, '#workspace-menu')
+    await picker(true)
+    await togglePin(second, [second])
+    key(bar, 'Escape')
+    await picker(false)
+    await ready('synthetic', workspaceFixtures, third)
+    await waitPins(pins)
+    await waitCurrent(third)
+    await ready('another-synthetic', otherItems, second)
+    await waitPins([second])
+    await waitCurrent(second)
+    await click(bar, '#workspace-menu')
+    await picker(true)
+    await clearWorkspaceUi('signedOut')
+    if ((await barState()).picker) key(bar, 'Escape')
+    await picker(false)
+    await ready('synthetic', workspaceFixtures, third)
+    await waitPins(pins)
+    await waitCurrent(third)
+    assert.equal(selections.length, 2)
+    return {
+      syntheticAccounts: 2,
+      selections: 2,
+      narrowWidth: 780,
+      visiblePins: layout.visiblePins
+    }
+  } finally {
+    guest.send = send
+    bridge.restore()
+  }
+}
+
 async function run() {
   allowWebRequest(session.defaultSession)
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, respond) =>
@@ -278,6 +578,7 @@ async function run() {
   const win = createFixtureWindow()
   const orca = win.webContents
   const { attach } = require(join(app.getAppPath(), 'multiorca/host.cjs'))
+  const workspaceBridge = captureWorkspaceHooks()
   await win.loadFile(join(fixture, 'blank.html'))
   await emulateCiScale(orca)
   attach(win)
@@ -405,8 +706,10 @@ async function run() {
   await click(guest, 'input[type=email]')
   await waitForFocus(guest, 'input[type=email]')
   await command(guest, 'Input.insertText', { text: draft })
-  await waitFor('the draft input value', async () =>
-    (await evaluate(guest, "document.querySelector('input[type=email]').value")) === draft
+  await waitFor(
+    'the draft input value',
+    async () =>
+      (await evaluate(guest, "document.querySelector('input[type=email]').value")) === draft
   )
   await evaluate(orca, "window.fixtureSession = { editor: 'unsaved' }")
   const [width, height] = win.getContentSize()
@@ -560,8 +863,9 @@ async function run() {
     loadingEvents.slice(retryStart).some(({ name }) => name === 'did-finish-load')
   )
   await waitFor('login UI recovered after Retry', loginVisible)
-  await waitFor('Retry clears failure overlay', async () =>
-    (await barState()).failed === false && !(await barVisible(bar, '#failure'))
+  await waitFor(
+    'Retry clears failure overlay',
+    async () => (await barState()).failed === false && !(await barVisible(bar, '#failure'))
   )
   assert.equal(await evaluate(orca, 'window.fixtureSession.editor'), 'unsaved')
   await screenshot(guest, 'recovered-login')
@@ -586,6 +890,14 @@ async function run() {
     `fetch(${JSON.stringify(options.origin + '/host-proof')}).then(response => response.json())`
   )
   assert.deepEqual(response, { anonymous: true })
+  report.workspacePins = await verifyWorkspacePins({
+    win,
+    orca,
+    bar,
+    guestChild,
+    bridge: workspaceBridge,
+    barState
+  })
   assert.ok(!win.isVisible())
   assert.deepEqual(violations, [])
   assert.ok(versionProbes > 0, 'The CLI version check was exercised without spawning a process')
@@ -634,6 +946,15 @@ async function runWeb() {
   await waitForDialog(bar, false)
   await click(bar, 'button[data-mode=multica]')
   await waitForMode(bar, 'multica')
+  await waitFor('Web mode hides the pinned-workspace controls', () =>
+    evaluate(
+      bar,
+      `['#workspace-menu', '#workspace-picker', '#workspace-overflow'].every((selector) => {
+      const element = document.querySelector(selector);
+      return !element || !element.getClientRects().length;
+    }) && !document.querySelector('#workspace-tabs button[data-workspace]')`
+    )
+  )
   const address = options.origin + '/web-client'
   const view = (
     await waitFor('the anonymous Web guest', () =>
@@ -673,7 +994,10 @@ async function runWeb() {
   await click(view, 'a')
   const next = options.origin + '/web-next'
   await waitFor('same-origin Web navigation', () =>
-    evaluate(view, `location.href === ${JSON.stringify(next)} && document.readyState === 'complete'`)
+    evaluate(
+      view,
+      `location.href === ${JSON.stringify(next)} && document.readyState === 'complete'`
+    )
   )
   await evaluate(view, "void location.assign('https://blocked.invalid/')")
   await delay(100)

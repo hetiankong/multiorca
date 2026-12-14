@@ -21,9 +21,9 @@ const repo = fileURLToPath(new URL('../', import.meta.url))
 const orca = join(repo, '.build/orca')
 const electron = join(orca, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron')
 const entry = join(orca, 'multiorca-test.cjs')
-const output = join(repo, '.cache/hostproof')
-const quitTimeout = 75_000
 const ciParity = process.env.MULTIORCA_HOST_CI_PARITY === '1'
+const output = join(repo, '.cache/hostproof', ciParity ? 'ci-parity' : '')
+const quitTimeout = 75_000
 
 async function observeForeground(root, env) {
   const script = join(root, 'observe.js')
@@ -190,7 +190,11 @@ async function run() {
         }
       )
       candidates.push(child.pid)
-      logs.push(Buffer.from(`\nHost ${mode} harness (${ciParity ? 'English, 1x' : 'system display profile'})\n`))
+      logs.push(
+        Buffer.from(
+          `\nHost ${mode} harness (${ciParity ? 'English, 1x' : 'system display profile'})\n`
+        )
+      )
       for (const pipe of [child.stdout, child.stderr]) pipe.on('data', (chunk) => logs.push(chunk))
       const exited = once(child, 'close')
       const deadline = setTimeout(() => child.kill('SIGKILL'), quitTimeout)
@@ -213,6 +217,11 @@ async function run() {
     }
     const webConfigDir = join(webPaths.userData, 'Multica')
     await mkdir(webConfigDir, { mode: 0o700 })
+    await copyFile(
+      join(userData, 'Multica', 'workspace-pins.json'),
+      join(webConfigDir, 'workspace-pins.json'),
+      constants.COPYFILE_EXCL
+    )
     const webConfig = { ...config, appUrl: origin + '/web-client', client: 'web' }
     await writeFile(join(webConfigDir, 'server.json'), JSON.stringify(webConfig), { mode: 0o600 })
     report.web = await launch('web', webPaths)

@@ -127,6 +127,10 @@ class EmbeddedWindow extends EventEmitter {
     this.parent = host.parent
     this.view = new native.WebContentsView({ webPreferences: prefs })
     this.webContents = this.view.webContents
+    // Only the embedded main window can populate the host's switcher.
+    route(this.webContents, 'on', 'workspaces:report', (_event, snapshot) => {
+      if (config && !this.parent.isDestroyed()) host.workspaces?.(snapshot, config.apiUrl)
+    })
     this.id = -this.webContents.id
     const subscriptions = []
     for (const name of [

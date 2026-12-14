@@ -25,18 +25,38 @@
           <svg viewBox="0 0 20 20">
             <rect x="2" y="3" width="16" height="14" rx="3" />
             <path d="m6 8 2 2-2 2m5 0h3" /></svg
-          >Orca
+          ><span class="mode-title">Orca</span>
         </button>
-        <button data-mode="multica" aria-pressed="false" title="Multica · ⌃⌘2">
-          <svg viewBox="0 0 20 20">
-            <path d="m10 2 8 4-8 4-8-4 8-4Zm-8 8 8 4 8-4m-16 4 8 4 8-4" /></svg
-          >Multica<span id="unread" hidden></span>
-        </button>
+        <div id="multica-group">
+          <button data-mode="multica" aria-pressed="false" title="Multica · ⌃⌘2">
+            <svg viewBox="0 0 20 20">
+              <path d="m10 2 8 4-8 4-8-4 8-4Zm-8 8 8 4 8-4m-16 4 8 4 8-4" /></svg
+            ><span class="mode-title">Multica</span><span id="unread" hidden></span>
+          </button>
+          <button
+            id="workspace-menu"
+            aria-haspopup="dialog"
+            aria-controls="workspace-picker"
+            aria-expanded="false"
+            hidden
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          </button>
+        </div>
+        <div id="workspace-strip" hidden>
+          <div id="workspace-tabs"></div>
+          <button
+            id="workspace-overflow"
+            aria-haspopup="dialog"
+            aria-controls="workspace-picker"
+            hidden
+          ></button>
+        </div>
         <button data-mode="split" aria-pressed="false" title="Split · ⌃⌘3">
           <svg viewBox="0 0 20 20">
             <rect x="2" y="3" width="16" height="14" rx="3" />
             <path d="M10 3v14" /></svg
-          ><span data-i="split">Split</span>
+          ><span data-i="split" class="mode-title">Split</span>
         </button>
       </nav>
       <div id="tools">
@@ -62,6 +82,31 @@
         </button>
       </div>
     </header>
+    <div id="workspace-picker" hidden>
+      <section id="workspace-popover" role="dialog" aria-labelledby="workspace-heading">
+        <div class="row">
+          <h2 id="workspace-heading" data-i="workspaces">Multica workspaces</h2>
+          <span id="pin-hint" data-i="pinHint">Pin to top</span>
+        </div>
+        <div id="workspace-list"></div>
+        <p id="workspace-message" role="status" hidden></p>
+        <button id="workspace-open" data-i="openMultica" hidden>Open Multica</button>
+      </section>
+    </div>
+    <template id="pin-icon">
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path d="m12 2 6 6-2 1-3 3-.5 4.5-9-9L8 7l3-3zM8 12l-5.5 5.5" />
+      </svg>
+    </template>
+    <template id="workspace-row">
+      <div class="workspace-row">
+        <button class="workspace-choice">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10 4 4 8-8" /></svg>
+          <span dir="auto"></span>
+        </button>
+        <button class="pin-toggle"></button>
+      </div>
+    </template>
     <section id="shade" hidden>
       <main role="dialog" aria-labelledby="heading" aria-modal="true">
         <div class="row">
@@ -131,6 +176,7 @@
       <h2 data-i="error">Multica could not load</h2>
       <button id="retry" data-i="retry">Retry</button>
     </div>
+    <script src="workspaces.js"></script>
     <script src="bar.js"></script>
   </body>
 </html>

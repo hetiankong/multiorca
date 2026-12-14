@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { createServer as tcpServer } from 'node:net'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import {
@@ -71,6 +71,21 @@ const issue = {
   created_at: stamp,
   updated_at: stamp
 }
+const otherWorkspace = {
+  ...workspace,
+  id: '66666666-6666-4666-8666-666666666666',
+  slug: 'synthetic-second-workspace',
+  name: 'Synthetic Workspace Two'
+}
+const otherIssue = {
+  ...issue,
+  id: '77777777-7777-4777-8777-777777777777',
+  workspace_id: otherWorkspace.id,
+  identifier: 'OTHER-1',
+  title: 'Synthetic second workspace issue'
+}
+const workspaces = [workspace, otherWorkspace]
+const workspaceSlugs = new Set(workspaces.map(({ slug }) => slug))
 const updatedTitle = 'Synthetic live issue update'
 const inboxItem = {
   id: '44444444-4444-4444-8444-444444444444',
@@ -104,7 +119,7 @@ async function readJSON(request) {
 
 function mock(slow) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 4096 })
-  const authed = new Set()
+  const authed = new Map()
   const calls = []
   const violations = []
   const upgrades = []
@@ -118,7 +133,11 @@ function mock(slow) {
     const method = request.method
     const authorization = request.headers.authorization
     const authenticated = authorization === `Bearer ${token}`
-    calls.push({ method, pathname, authenticated, workspace: request.headers['x-workspace-slug'] })
+    const workspaceSlug = request.headers['x-workspace-slug']
+    calls.push({ method, pathname, authenticated, workspace: workspaceSlug })
+    const scopedIssue = workspaceSlug === otherWorkspace.slug ? otherIssue : issue
+    const shownIssue =
+      updated && scopedIssue === issue ? { ...issue, title: updatedTitle } : scopedIssue
     if (slow && !pathname.startsWith('/fixture/')) await delay(180)
     if (authorization && !authenticated) violations.push('unexpected REST authorization')
     if (method === 'OPTIONS') {
@@ -128,6 +147,7 @@ function mock(slow) {
     if (method === 'GET' && pathname === '/fixture/connection-state') {
       return json(response, {
         active: authed.size,
+        activeWorkspaces: [...authed.values()],
         authenticated: events.authenticated,
         closed: events.closed
       })
@@ -142,11 +162,12 @@ function mock(slow) {
       return json(response, { token, user })
     }
     if (pathname === '/fixture/push' && method === 'POST') {
-      if (!authenticated || !authed.size)
+      const targets = [...authed].filter(([, slug]) => slug === workspace.slug)
+      if (!authenticated || !targets.length)
         return json(response, { error: 'no authorized socket' }, 409)
       if (updated) return json(response, { ok: true })
       updated = true
-      for (const socket of authed) {
+      for (const [socket] of targets) {
         socket.send(
           JSON.stringify({
             type: 'issue:updated',
@@ -160,9 +181,11 @@ function mock(slow) {
     }
     if (authenticated && method === 'POST' && pathname === '/api/issues/table/rows') {
       const body = await readJSON(request)
+      if (!workspaceSlugs.has(workspaceSlug))
+        return json(response, { error: 'missing fixture workspace context' }, 400)
       const rows =
         !body.parent_id && (!body.group_key || /(^|:)todo$/.test(body.group_key))
-          ? [{ issue: updated ? { ...issue, title: updatedTitle } : issue, direct_child_count: 0 }]
+          ? [{ issue: shownIssue, direct_child_count: 0 }]
           : []
       return json(response, {
         query_fingerprint: 'fixture',
@@ -204,17 +227,25 @@ function mock(slow) {
       return json(response, { error: 'fixture cannot mutate application records' }, 403)
     }
     if (pathname === '/api/me') return json(response, user)
-    if (pathname === '/api/workspaces') return json(response, [workspace])
-    if (pathname === `/api/workspaces/${workspace.slug}`) return json(response, workspace)
-    if (pathname === '/api/issues') return json(response, { issues: [issue], total: 1 })
-    if (pathname === '/api/issues/search') return json(response, { issues: [issue] })
-    if ([`/api/issues/${issue.id}`, `/api/issues/${issue.identifier}`].includes(pathname)) {
-      return json(response, updated ? { ...issue, title: updatedTitle } : issue)
+    if (pathname === '/api/workspaces') return json(response, workspaces)
+    const requestedWorkspace = workspaces.find(
+      ({ id, slug }) =>
+        pathname === `/api/workspaces/${id}` || pathname === `/api/workspaces/${slug}`
+    )
+    if (requestedWorkspace) return json(response, requestedWorkspace)
+    if (pathname === '/api/issues') return json(response, { issues: [shownIssue], total: 1 })
+    if (pathname === '/api/issues/search') return json(response, { issues: [shownIssue] })
+    if (
+      [`/api/issues/${scopedIssue.id}`, `/api/issues/${scopedIssue.identifier}`].includes(pathname)
+    ) {
+      return json(response, shownIssue)
     }
     if (pathname === '/api/inbox/unread-summary') {
       return json(response, updated ? [{ workspace_id: workspace.id, count: 1 }] : [])
     }
-    if (pathname === '/api/inbox') return json(response, updated ? [inboxItem] : [])
+    if (pathname === '/api/inbox') {
+      return json(response, updated && workspaceSlug === workspace.slug ? [inboxItem] : [])
+    }
     if (pathname.endsWith('/members'))
       return json(response, [{ user_id: user.id, ...user, role: 'owner' }])
     if (pathname === '/api/issue-statuses') return json(response, { statuses: [] })
@@ -231,9 +262,10 @@ function mock(slow) {
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url, 'http://127.0.0.1')
     const origin = request.headers.origin ?? null
+    const workspaceSlug = url.searchParams.get('workspace_slug')
     upgrades.push({
       path: url.pathname,
-      workspace: url.searchParams.get('workspace_slug'),
+      workspace: workspaceSlug,
       hasTokenInUrl: url.searchParams.has('token'),
       origin
     })
@@ -241,7 +273,7 @@ function mock(slow) {
     // hidden file-backed Electron surface the browser emits no Origin header.
     if (
       url.pathname !== '/ws' ||
-      url.searchParams.get('workspace_slug') !== workspace.slug ||
+      !workspaceSlugs.has(workspaceSlug) ||
       url.searchParams.has('token') ||
       origin !== null
     ) {
@@ -268,7 +300,7 @@ function mock(slow) {
           }
           if (slow) await delay(2_000)
           if (ws.readyState !== 1 || authed.has(ws)) return
-          authed.add(ws)
+          authed.set(ws, workspaceSlug)
           events.authenticated += 1
           ws.send(JSON.stringify({ type: 'auth_ack' }))
         } else if (frame.type === 'ping') {
@@ -346,14 +378,16 @@ async function run() {
         root,
         userData,
         desktop,
-        configPath,
         hostConfig,
         deniedPort,
         email,
         code,
         token,
+        userId: user.id,
         workspace,
+        otherWorkspace,
         issue,
+        otherIssue,
         updatedTitle,
         ciRepro,
         profileDir: join(env.HOME, '.multica', 'profiles', `multiorca-127.0.0.1-${port}`)
@@ -361,13 +395,20 @@ async function run() {
       { mode: 0o600 }
     )
     await copyFile(join(repo, 'test/session-harness.cjs'), join(root, 'main.cjs'))
+    await writeFile(join(root, 'blank.html'), '<!doctype html><html><body></body></html>')
     await writeFile(
       join(root, 'package.json'),
       '{"name":"multiorca-session-fixture","main":"main.cjs"}'
     )
     const policy = join(root, 'sandbox.sb')
     stage = 'verify Seatbelt controls'
-    await writeFile(policy, sandboxProfile(root, realpathSync(homedir()), port, null))
+    // The shared policy permits only the built desktop subtree inside the real
+    // home. The native toolbar and host live beside it in the same staged tree.
+    const hostRoot = dirname(desktop)
+    const orcaManifest = join(dirname(hostRoot), 'package.json')
+    const hostSources = `(allow file-read* (subpath ${JSON.stringify(hostRoot)})
+  (literal ${JSON.stringify(orcaManifest)}))\n`
+    await writeFile(policy, sandboxProfile(root, realpathSync(homedir()), port, null) + hostSources)
     execFileSync(
       seatbelt,
       [
@@ -430,17 +471,21 @@ async function run() {
         `Missing authenticated request for ${pathname}`
       )
     }
-    assert.ok(
-      backend.calls.some(
-        (call) =>
-          call.pathname === '/api/issues/table/rows' &&
-          call.workspace === workspace.slug &&
-          call.authenticated
+    for (const { slug } of workspaces) {
+      assert.ok(
+        backend.calls.some(
+          (call) =>
+            call.pathname === '/api/issues/table/rows' &&
+            call.workspace === slug &&
+            call.authenticated
+        ),
+        'Both workspace issue lists must use authenticated workspace-scoped API requests'
       )
-    )
+    }
     assert.ok(backend.calls.some((call) => call.pathname === '/api/tokens' && call.authenticated))
     assert.ok(backend.events.pushed >= 2)
-    assert.ok(backend.events.authenticated >= 1)
+    assert.ok(backend.events.authenticated >= 4)
+    assert.ok(backend.upgrades.some((upgrade) => upgrade.workspace === otherWorkspace.slug))
     assert.equal(
       backend.events.authenticated,
       backend.events.closed,
@@ -450,7 +495,7 @@ async function run() {
     report.foreground = await foreground.stop(child.pid)
     foreground = undefined
     await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 })
-    console.log('Desktop session, workspace, issues, realtime, and logout passed.')
+    console.log('Desktop session, workspace tabs, issues, realtime, and logout passed.')
   } catch (error) {
     diagnostics = await readFile(join(root, 'diagnostics.json'), 'utf8')
       .then((value) => JSON.parse(value))
@@ -477,6 +522,15 @@ async function run() {
           exit,
           checks: diagnostics,
           http: counts,
+          scopedIssueRequests: workspaces.map(
+            ({ slug }) =>
+              backend.calls.filter(
+                (call) =>
+                  call.pathname === '/api/issues/table/rows' &&
+                  call.workspace === slug &&
+                  call.authenticated
+              ).length
+          ),
           websocket: backend.events,
           rejectedRequests: backend.violations.length,
           error: error.code === 'ERR_ASSERTION' ? 'assertion-failed' : 'exception'

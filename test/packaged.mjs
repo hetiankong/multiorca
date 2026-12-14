@@ -169,12 +169,14 @@ export async function inspectBundle(bundle = bundleInput) {
   assert.deepEqual(JSON.parse(await readFile(join(resourcesRoot, 'versions.json'), 'utf8')), lock)
   const hostAssets = [
     'host.cjs',
+    'workspaces.cjs',
     'connection.cjs',
     'policy.cjs',
     'web.cjs',
     'bar/index.html',
     'bar/preload.cjs',
     'bar/bar.js',
+    'bar/workspaces.js',
     'bar/style.css'
   ]
   const sourceAssets = await readdir(join(source, 'integration/host'))

@@ -15,6 +15,16 @@ const labels = {
   stopping: ['Stopping', '停止中'],
   disabled: ['Disabled', '未启用'],
   split: ['Split', '分屏'],
+  workspaces: ['Multica workspaces', 'Multica 工作区'],
+  pinHint: ['Pin to top', '固定到顶部'],
+  unpin: ['Unpin from top', '取消固定'],
+  more: ['More pinned workspaces', '更多已固定的工作区'],
+  workspaceLoading: ['Loading workspaces…', '正在加载工作区…'],
+  workspaceEmpty: ['No workspaces yet.', '还没有工作区。'],
+  workspaceSignedOut: ['Sign in to Multica to pin workspaces.', '登录 Multica 后即可固定工作区。'],
+  workspaceUnavailable: ['Could not load workspaces.', '无法加载工作区。'],
+  pinFailed: ['Could not save this change.', '无法保存固定设置。'],
+  openMultica: ['Open Multica', '打开 Multica'],
   manage: ['Local runtime', '本地运行时'],
   reload: ['Reload Multica', '重新加载 Multica'],
   project: ['Releases ↗', '发布版本 ↗'],
@@ -44,6 +54,7 @@ const labels = {
 }
 let zh = navigator.language.startsWith('zh')
 const t = (name) => (labels[name] || labels.ready)[zh ? 1 : 0]
+const renderWorkspaces = workspaceSwitcher($, t, request)
 function render(s) {
   zh = s.zh
   document.documentElement.lang = zh ? 'zh-CN' : 'en'
@@ -78,6 +89,7 @@ function render(s) {
       input.value = s.config?.[input.name] || ''
   }
   $('shade').hidden = !s.panel
+  renderWorkspaces(s)
 }
 $('check').onclick = async () => {
   const button = $('check')

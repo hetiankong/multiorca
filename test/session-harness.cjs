@@ -1,23 +1,30 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
+const { once } = require('node:events')
 const { renameSync, writeFileSync } = require('node:fs')
 const { readFile, writeFile } = require('node:fs/promises')
-const { join } = require('node:path')
+const { dirname, join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { app, BrowserWindow, dialog, shell } = require('electron')
 const fixture = require('./arguments.json')
 
 const transitions = []
-const badges = []
 let guest
+let bar
 const startedAt = Date.now()
 const diagnosticsPath = join(fixture.root, 'diagnostics.json')
 let phase = 'electron-bootstrap'
 let renderGone = false
 let locale = 'unknown'
 let deviceScale = null
+let hostFailure = null
+let hostViews = null
 const waitBudget = 40_000
+const editor = '[data-mc="comment-composer"] .tiptap[contenteditable="true"]'
+const draft = 'Synthetic comment draft, never submitted.'
+const expectedWorkspaceIds = [fixture.workspace.id, fixture.otherWorkspace.id]
 
 function checkpoint(nextPhase, outcome = 'running') {
   phase = nextPhase
@@ -30,7 +37,9 @@ function checkpoint(nextPhase, outcome = 'running') {
       elapsedMs: Date.now() - startedAt,
       renderGone,
       locale,
-      deviceScale
+      deviceScale,
+      hostFailure,
+      hostViews
     }),
     { mode: 0o600 }
   )
@@ -82,9 +91,32 @@ app.on('browser-window-created', (_event, candidate) => {
   for (const name of ['show', 'focus', 'enter-full-screen'])
     candidate.on(name, () => transitions.push(name))
 })
+const logError = console.error
+console.error = (...args) => {
+  if (args[0] === '[MultiOrca] Multica startup failed:') {
+    const message = String(args[1] ?? '')
+    const categories = [
+      ['staged module not found', /Cannot find module/],
+      ['staged file or action denied', /EPERM|EACCES|ERR_ACCESS_DENIED|operation not permitted/i],
+      ['invalid runtime configuration', /runtime config|invalid.*URL/i],
+      ['native method unavailable', /is not a function|Cannot read properties/],
+      ['IPC handler already registered', /second handler|already registered/i]
+    ]
+    hostFailure = categories.find(([, pattern]) => pattern.test(message))?.[0] ?? 'other'
+  }
+  logError(...args)
+}
+
+function evaluate(contents, fn, ...args) {
+  return contents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, false)
+}
 
 function renderer(fn, ...args) {
-  return guest.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, false)
+  return evaluate(guest, fn, ...args)
+}
+
+function toolbar(fn, ...args) {
+  return evaluate(bar, fn, ...args)
 }
 
 async function waitFor(label, fn, ...args) {
@@ -102,6 +134,25 @@ async function waitForCondition(label, check) {
   const error = new Error('Session step timed out')
   error.code = 'SESSION_STEP_TIMEOUT'
   throw error
+}
+
+function clickBar(label, selector) {
+  return waitForCondition(label, () =>
+    toolbar((selector) => {
+      const button = document.querySelector(selector)
+      if (!button || button.disabled || !button.getClientRects().length) return false
+      button.click()
+      return true
+    }, selector).catch(() => false)
+  )
+}
+
+function hostState() {
+  return toolbar(() => window.multiOrca.request('state')).catch(() => null)
+}
+
+function scopeMatches(connection, { slug }) {
+  return connection?.active === 1 && connection.activeWorkspaces?.[0] === slug
 }
 
 async function expectText(label, text) {
@@ -185,21 +236,19 @@ function connectionState() {
   ).catch(() => null)
 }
 
-async function draftAndRealtime() {
+async function saveCommentDraft() {
   await clickIssueLink(fixture.issue.identifier)
   await waitFor(
     'issue detail comment composer',
     () => !!document.querySelector('[data-testid="comment-composer-shell"]')
   )
   await renderer(() => document.querySelector('[data-testid="comment-composer-shell"]').click())
-  const editor = '[data-mc="comment-composer"] .tiptap[contenteditable="true"]'
   await waitFor(
     'comment editor',
     (selector) => !!document.querySelector(selector)?.getClientRects().length,
     editor
   )
-  const draft = 'Synthetic comment draft, never submitted.'
-  const debuggerClient = guest.webContents.debugger
+  const debuggerClient = guest.debugger
   debuggerClient.attach('1.3')
   try {
     for (const type of ['keyDown', 'keyUp']) {
@@ -232,32 +281,204 @@ async function draftAndRealtime() {
       ),
     draft
   )
+}
 
+function currentIssueTab() {
+  return renderer((identifier) => {
+    const active = document.querySelector('[data-tab-frame][data-active="true"]')
+    return active?.innerText.includes(identifier) ? active.dataset.tabId : null
+  }, fixture.issue.identifier).catch(() => null)
+}
+
+function retainedDraft(label) {
+  return waitFor(
+    label,
+    (selector, text) => document.querySelector(selector)?.textContent?.includes(text),
+    editor,
+    draft
+  )
+}
+
+async function checkPersistedPins() {
+  checkpoint('read fixture toolbar pin persistence')
+  const file = join(fixture.userData, 'Multica', 'workspace-pins.json')
+  const pins = JSON.parse(await readFile(file, 'utf8'))
+  const digest = (value) => createHash('sha256').update(value).digest('hex')
+  const scope = `${digest(fixture.hostConfig.apiUrl)}.${digest(fixture.userId)}`
+  assert.deepEqual(pins, { [scope]: expectedWorkspaceIds })
+}
+
+async function checkWorkspaceTabs() {
+  const starting = await waitForCondition(
+    'toolbar receives both authorized Multica workspaces',
+    async () => {
+      const state = await hostState()
+      return (
+        state?.workspaces?.status === 'ready' &&
+        state.workspaces.activeId === fixture.workspace.id &&
+        state
+      )
+    }
+  )
+  assert.deepEqual(
+    starting.workspaces.items
+      .map(({ id, name, slug }) => ({ id, name, slug }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    [fixture.workspace, fixture.otherWorkspace].map(({ id, name, slug }) => ({ id, name, slug }))
+  )
+  assert.deepEqual(starting.workspaces.pins, [])
+  await clickBar('open toolbar workspace picker', '#workspace-menu')
+  await waitForCondition('both workspaces rendered in the open toolbar picker', async () => {
+    const state = await hostState()
+    return (
+      state?.picker &&
+      toolbar(
+        (ids) =>
+          ids.every(
+            (id) =>
+              document.querySelector(`#workspace-list [data-pin="${id}"]`)?.getClientRects().length
+          ),
+        expectedWorkspaceIds
+      )
+    )
+  })
+  for (const [index, id] of expectedWorkspaceIds.entries()) {
+    await clickBar(
+      `pin workspace ${index + 1} from the toolbar picker`,
+      `#workspace-list [data-pin="${id}"]`
+    )
+    await waitForCondition(
+      'pin applied without leaving the picker or changing workspace',
+      async () => {
+        const state = await hostState()
+        const pins = state?.workspaces?.pins
+        return (
+          state?.picker &&
+          state.workspaces.activeId === fixture.workspace.id &&
+          pins?.length === index + 1 &&
+          expectedWorkspaceIds.slice(0, index + 1).every((item) => pins.includes(item)) &&
+          toolbar(
+            (id) =>
+              document
+                .querySelector(`#workspace-list [data-pin="${id}"]`)
+                ?.getAttribute('aria-pressed') === 'true',
+            id
+          )
+        )
+      }
+    )
+  }
+  await clickBar('close toolbar workspace picker', '#workspace-menu')
+  await waitForCondition('workspace picker closed with both pins visible', async () => {
+    const state = await hostState()
+    return (
+      state?.picker === false &&
+      toolbar(
+        (ids) =>
+          ids.every(
+            (id) =>
+              document
+                .querySelector(`#workspace-tabs button[data-workspace="${id}"]`)
+                ?.getClientRects().length
+          ),
+        expectedWorkspaceIds
+      )
+    )
+  })
+  await checkPersistedPins()
+}
+
+async function selectPinnedWorkspace(target) {
+  await clickBar(
+    'activate pinned workspace from toolbar',
+    `#workspace-tabs button[data-workspace="${target.id}"]`
+  )
+  await waitForCondition('toolbar reports the selected workspace', async () => {
+    const state = await hostState()
+    return (
+      state?.workspaces?.status === 'ready' &&
+      state.workspaces.activeId === target.id &&
+      toolbar((id) => {
+        const tabs = Array.from(document.querySelectorAll('#workspace-tabs button[data-workspace]'))
+        const selected = tabs.filter((tab) => tab.getAttribute('aria-current') === 'true')
+        return selected.length === 1 && selected[0].dataset.workspace === id
+      }, target.id)
+    )
+  })
+}
+
+async function switchAwayAndReturn() {
+  const originalTab = await waitForCondition('record original Multica issue tab', currentIssueTab)
+  await waitForCondition('original workspace WebSocket authenticated', async () =>
+    scopeMatches(await connectionState(), fixture.workspace)
+  )
+  await selectPinnedWorkspace(fixture.otherWorkspace)
+  await expectText('second workspace issue list rendered', fixture.otherIssue.title)
+  assert.equal(
+    await renderer((title) => document.body.innerText.includes(title), fixture.issue.title),
+    false
+  )
+  await waitForCondition('second workspace WebSocket authenticated', async () =>
+    scopeMatches(await connectionState(), fixture.otherWorkspace)
+  )
+  await selectPinnedWorkspace(fixture.workspace)
+  await waitForCondition(
+    'original Multica issue tab restored on switch back',
+    async () => (await currentIssueTab()) === originalTab
+  )
+  await retainedDraft('original comment draft restored on switch back')
+  return originalTab
+}
+
+async function reloadAndRealtime(originalTab) {
   // A fast composer can finish before a slow runner authenticates the first
   // socket. Prove the original session is connected before intentionally
   // destroying that renderer, so both connections are actually exercised.
   const beforeReload = await waitForCondition('WebSocket authenticated before reload', async () => {
     const state = await connectionState()
-    return state?.active === 1 && state
+    return scopeMatches(state, fixture.workspace) && state
   })
   checkpoint('reload persisted comment draft')
-  guest.webContents.reload()
+  guest.reload()
   await expectText('issue detail reloaded', fixture.issue.title)
-  await waitFor(
-    'the comment draft restored in the editor after reload',
-    (selector, text) => document.querySelector(selector)?.textContent?.includes(text),
-    editor,
-    draft
-  )
+  await retainedDraft('the comment draft restored in the editor after reload')
+  assert.equal(await currentIssueTab(), originalTab)
   const afterReload = await waitForCondition(
     'replacement WebSocket authenticated after reload',
     async () => {
       const state = await connectionState()
       return (
-        state?.active === 1 &&
+        scopeMatches(state, fixture.workspace) &&
         state.authenticated > beforeReload.authenticated &&
         state.closed >= beforeReload.authenticated &&
         state
+      )
+    }
+  )
+  checkpoint('reload toolbar to restore workspace pins')
+  const toolbarLoaded = once(bar, 'did-finish-load', { signal: AbortSignal.timeout(waitBudget) })
+  bar.reload()
+  await toolbarLoaded
+  await waitForCondition(
+    'both workspace pins restored after the toolbar and guest reload',
+    async () => {
+      const state = await hostState()
+      const current = state?.workspaces
+      return (
+        current?.status === 'ready' &&
+        current.activeId === fixture.workspace.id &&
+        current.pins?.length === expectedWorkspaceIds.length &&
+        expectedWorkspaceIds.every((id) => current.pins.includes(id)) &&
+        toolbar(
+          (ids) =>
+            ids.every(
+              (id) =>
+                document
+                  .querySelector(`#workspace-tabs button[data-workspace="${id}"]`)
+                  ?.getClientRects().length
+            ),
+          expectedWorkspaceIds
+        )
       )
     }
   )
@@ -300,6 +521,20 @@ async function signOut(afterReload) {
       !!document.querySelector('form input[type=email]') &&
       localStorage.getItem('multica_token') === null
   )
+  await waitForCondition('logout clears the visible toolbar workspace state', async () => {
+    const state = await hostState()
+    const current = state?.workspaces
+    return (
+      state?.picker === false &&
+      current?.status === 'signedOut' &&
+      !current.activeId &&
+      current.items?.length === 0 &&
+      current.pins?.length === 0 &&
+      toolbar(
+        () => document.querySelectorAll('#workspace-tabs button[data-workspace]').length === 0
+      )
+    )
+  })
   assert.equal(
     await renderer(
       (slug) => localStorage.getItem('multica_comment_drafts:' + slug),
@@ -338,27 +573,26 @@ async function run() {
     height: 930,
     useContentSize: true
   })
-  await require(join(fixture.desktop, 'out/main/index.js')).start({
-    parent,
-    configPath: fixture.configPath,
-    mount(window) {
-      guest = window
-      guest.webContents.on('render-process-gone', () => {
-        renderGone = true
-      })
-      window.view.setBounds({ x: 0, y: 0, width: 1440, height: 930 })
-      parent.contentView.addChildView(window.view)
-    },
-    reveal() {},
-    hide() {},
-    key() {},
-    status() {},
-    badge(count) {
-      badges.push(count)
-    },
-    login() {
-      throw new Error('Unexpected external login')
-    }
+  await parent.loadFile(join(fixture.root, 'blank.html'))
+  require(join(dirname(fixture.desktop), 'host.cjs')).attach(parent)
+  function findView(suffix) {
+    return parent.contentView.children
+      .map((view) => view.webContents)
+      .find((contents) => contents && !contents.isDestroyed() && contents.getURL().endsWith(suffix))
+  }
+  bar = await waitForCondition('real host toolbar mounted', () => findView('/bar/index.html'))
+  bar.on('render-process-gone', () => {
+    renderGone = true
+  })
+  await clickBar('enter Multica using the native toolbar', 'button[data-mode="multica"]')
+  guest = await waitForCondition('real host mounted the Multica desktop view', async () => {
+    hostViews = parent.contentView.children.length
+    const state = await hostState()
+    assert.ok(!state?.failed, 'The real host reported a desktop load failure')
+    return findView('/desktop/out/renderer/index.html')
+  })
+  guest.on('render-process-gone', () => {
+    renderGone = true
   })
   const rendererConfig = await waitFor(
     'the staged renderer preload',
@@ -396,8 +630,20 @@ async function run() {
   )
   await fillAndSignIn()
   await loadIssueList()
-  const { afterReload, ...realtime } = await draftAndRealtime()
-  await waitForCondition('unread badge received', () => badges.includes(1))
+  await checkWorkspaceTabs()
+  await saveCommentDraft()
+  const originalTab = await switchAwayAndReturn()
+  const { afterReload, ...realtime } = await reloadAndRealtime(originalTab)
+  await waitForCondition('unread badge reaches the actual toolbar', async () => {
+    const state = await hostState()
+    return (
+      state?.count === 1 &&
+      toolbar(() => {
+        const unread = document.querySelector('#unread')
+        return unread && !unread.hidden && unread.textContent === '1'
+      })
+    )
+  })
   await signOut(afterReload)
   checkpoint('hidden native window and no activation')
   assert.deepEqual(
@@ -410,6 +656,12 @@ async function run() {
     JSON.stringify({
       signedInViaEmailForm: true,
       workspaceRendered: true,
+      originalAndSecondWorkspacePinned: true,
+      secondIssueListRendered: true,
+      originalIssueTabAndDraftRestored: true,
+      workspacePinsRestoredAfterToolbarAndGuestReload: true,
+      workspacePinsPersistedForFixtureAccount: true,
+      toolbarWorkspaceStateClearedOnLogout: true,
       issueListRendered: true,
       ...realtime,
       unreadBadgeReceived: true,

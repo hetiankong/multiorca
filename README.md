@@ -34,6 +34,16 @@ Open the ZIP in `dist/` and move **MultiOrca.app** to Applications. The local bu
 
 MultiOrca also recognizes `multiorca://orca`, `multiorca://multica` and `multiorca://split`. To open a specific Desktop page, use a route such as `multiorca://split/issues`. The supported destinations are `issues`, `inbox`, `agents`, `projects` and `runtimes`.
 
+### Pin Multica workspaces
+
+In MultiOrca 0.2.0 or later, sign in with **Multica Desktop** and click the arrow next to **Multica** in the toolbar. Click the pin beside a workspace to add a tab. Click it again to unpin. Tabs keep the order you pinned them in.
+
+![Three pinned workspaces in the toolbar with sample names](docs/workspace-tabs.png)
+
+Click a tab to resume its last page. In split view only the Multica pane changes. Use **+N** on narrow windows to reach more workspaces. You can also select a workspace by name in the menu or press Esc to dismiss it.
+
+Pins stay on this Mac and are separate for each server and account. They disappear at sign-out and return when you sign back in. Web mode uses the website's workspace switcher.
+
 ### Choose how Multica runs
 
 - **Desktop** uses the upstream desktop interface, bundled CLI, native file dialogs, voice engine, issue windows, and unread notifications. The right-hand settings button lets you select endpoints and enable the optional Multica menu bar item.
