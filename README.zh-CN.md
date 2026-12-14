@@ -41,6 +41,20 @@ npm run package
 
 也可以通过 `multiorca://orca`、`multiorca://multica` 或 `multiorca://split` 打开对应视图。桌面模式支持直接进入指定页面，例如 `multiorca://split/issues` 打开分屏和工单列表。可选页面为 `issues`、`inbox`、`agents`、`projects`、`runtimes`。
 
+## 接入自部署的 Multica
+
+点右上角的滑块图标，打开 **MultiOrca 设置 → Multica 连接**，客户端选 **Multica Desktop**。如果网页和 API 共用一个反向代理，按下表示例填写，域名换成自己的。
+
+| 字段 | 示例 |
+| --- | --- |
+| API | `https://tasks.example.org` |
+| Web | `https://tasks.example.org` |
+| WebSocket | `wss://tasks.example.org/ws` |
+
+API 填服务根地址，不要再加 `/api`。如果前后端分域，Web 填登录网站，API 和 WebSocket 填后端对应地址。保存后按 **⌘Q** 完全退出，重新打开并登录。用另一端更新工单，确认当前页面能自动刷新。反向代理需要支持 `/ws` 的 WebSocket 升级。公网请用 HTTPS 和 WSS，本机回环隧道可用 HTTP 和 WS。
+
+独立设置保存在 `~/Library/Application Support/MultiOrca/Multica/server.json`。点“恢复桌面版配置”后会重新读取 `~/.multica/desktop.json`，若该文件不存在则使用官方云服务。只有可用网页时可选 **Multica Web**，它使用独立的浏览器登录状态。切换服务不会搬迁服务端数据。
+
 ## 版本与许可
 
 两个官方版本分别锁定在 [versions.json](versions.json)。点击设置里的“检查上游版本”可按需查询 GitHub，不会自动下载安装。安装并登录 GitHub CLI 后也可运行 `npm run upstream` 对比正式发布版。更新经过构建和测试后再安装，官方客户端的自动更新器不会覆盖 MultiOrca。

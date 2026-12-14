@@ -41,6 +41,20 @@ MultiOrca also recognizes `multiorca://orca`, `multiorca://multica` and `multior
 
 If another app already runs your Multica tasks, leave the new runtime stopped. MultiOrca defaults to automatic start off. To run tasks locally, sign in and use **Local runtime**. Check the correct machine and workspace before enabling agents. A local runtime can use the files and developer tools available to your account.
 
+## Connect to self-hosted Multica
+
+Open **MultiOrca settings** (sliders at the top right), choose **Multica Desktop**, and enter the three public endpoints of your deployment.
+
+| Field | Example for a single reverse proxy |
+| --- | --- |
+| API | `https://tasks.example.org` |
+| Web | `https://tasks.example.org` |
+| WebSocket | `wss://tasks.example.org/ws` |
+
+Use the API base, without an extra `/api`. If your API is on a separate host, use that host for API and WebSocket and keep Web on the sign-in site. Save, quit with **⌘Q**, reopen and sign in. Check that an issue update arrives without refreshing. The proxy must forward WebSocket upgrades at `/ws`. Use HTTPS/WSS for remote servers. HTTP/WS is supported for loopback tunnels.
+
+The override lives in `~/Library/Application Support/MultiOrca/Multica/server.json`. **Use Desktop defaults** removes this override and reads `~/.multica/desktop.json` again. If that file is missing, Desktop uses Multica Cloud. **Multica Web** requires a working website and uses its own browser session. Changing servers does not move any server-side data.
+
 ## Upstream policy
 
 [versions.json](versions.json) pins source commits, archive checksums and the Multica CLI checksum. The host is built from Orca, with a separately compiled Multica desktop view. Both maintain their own runtime protocols. The build preserves product branding and uses its own application ID. Neither official updater can replace the combined client.
